@@ -181,7 +181,7 @@ td .link.danger { display: block; }
 .prompt label { font-family: var(--label); font-size: 1.15rem; }
 .prompt input { flex: 1; min-width: 200px; font-family: var(--mono); font-size: 1.05rem; padding: 9px 11px; }
 
-.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--rule); border-radius: 9px; overflow: hidden; }
+.modes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--rule); border-radius: 9px; overflow: hidden; }
 .mode { border: 0; background: transparent; text-align: left; padding: 12px 14px; display: grid; gap: 4px; align-content: start; }
 .mode + .mode { border-left: 1px solid var(--rule-strong); }
 .mode b { font-size: .95rem; font-weight: 600; }
@@ -509,7 +509,10 @@ html:has(.tray) body { background: var(--panel); overflow: hidden; }
   .branch .branch-routes { min-width: 0; padding: 6px; font-size: .79rem; }
   .tunnel-icon { display: none; }
   .branch-session { grid-template-columns: minmax(0,1fr) auto; }
+  .modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mode { padding: 9px; }
+  .mode:nth-child(3) { border-left: 0; }
+  .mode:nth-child(n+3) { border-top: 1px solid var(--rule-strong); }
   .event-list li { grid-template-columns: auto 1fr auto; gap: 4px 10px; }
   .event-list li span:last-child { grid-column: 1 / -1; }
   .tabs { gap: 12px; }

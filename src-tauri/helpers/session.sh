@@ -101,6 +101,7 @@ declare -A applied=()   # published destination -> original, as routed and trans
 vpn_path=vr-tunnel
 peer_link=vr-uplink
 tunnel_mode=split
+traffic_off=false
 full_active=false
 learn_pid=""
 
@@ -150,20 +151,52 @@ stop_learning() {
     rm -f -- learner-ready
 }
 
-# The desktop app writes split, full or learn to tunnel-mode.txt while the session runs.
+# The DNS relay's route, and the file that lists the relay for the DNS chain.
+publish_dns() {
+    [[ -n $dns_address && $dns_published == false ]] || return 0
+    ip route replace "$dns_address" via "$peer" dev "$host_link"
+    dns_published=true
+    printf '%s\n' "${dns_address%/*}" > "$runtime/relay-$profile"
+}
+
+withdraw_dns() {
+    [[ $dns_published == true ]] || return 0
+    rm -f -- "$runtime/relay-$profile"
+    ip route del "$dns_address" via "$peer" dev "$host_link" || true
+    dns_published=false
+}
+
+# Off: the tunnel stays up, but WSL has no route into it. Without this, a range of this VPN would
+# still be reached while another VPN sends all Windows traffic to WSL.
+set_traffic() {  # on|off
+    if [[ $1 == off && $traffic_off == false ]]; then
+        traffic_off=true
+        withdraw_dns
+        apply_routes
+    elif [[ $1 == on && $traffic_off == true ]]; then
+        traffic_off=false
+        publish_dns
+        apply_routes
+    fi
+}
+
+# The desktop app writes off, split, full or learn to tunnel-mode.txt while the session runs.
 apply_mode() {
     local wanted=$1
-    [[ $wanted == full || $wanted == learn ]] || wanted=split
+    [[ $wanted == off || $wanted == full || $wanted == learn ]] || wanted=split
     [[ $wanted != "$tunnel_mode" ]] || return 0
     # A split-only gateway drops internet traffic: sending everything to it cuts Windows off.
     # Windows switches only after this acknowledgement, so a refusal never touches its routes.
-    if [[ $wanted != split ]] && ! in_namespace ip -4 route get 1.1.1.1 2>/dev/null | grep -q " dev $vpn_path "; then
+    if [[ $wanted == full || $wanted == learn ]] && ! in_namespace ip -4 route get 1.1.1.1 2>/dev/null | grep -q " dev $vpn_path "; then
         echo "This VPN has no internet route: staying in split."
+        set_traffic on
+        tunnel_mode=split
         printf '%s\n' split > tunnel-mode.txt
         printf '%s\n' refused > linux-mode.txt
         return 0
     fi
-    if [[ $wanted == split ]]; then full_routing del; else full_routing add; fi
+    if [[ $wanted == off ]]; then set_traffic off; else set_traffic on; fi
+    if [[ $wanted == full || $wanted == learn ]]; then full_routing add; else full_routing del; fi
     if [[ $wanted == learn && -z $learn_pid ]]; then
         local -a ignored=()
         [[ -z $dns_address ]] || ignored+=("${dns_address%/*}")
@@ -443,6 +476,8 @@ apply_routes() {
         read -r original destination <<< "$pair"
         if routed_by_tunnel "$original"; then wanted[$destination]=$original; else unrouted+=("$original"); fi
     done
+    # Traffic off: the plan stays current, but nothing is published.
+    [[ $traffic_off == false ]] || wanted=()
     for destination in "${!applied[@]}"; do
         if [[ ${wanted[$destination]:-} != "${applied[$destination]}" ]]; then
             original=${applied[$destination]}
@@ -652,9 +687,7 @@ while kill -0 "$vpn_pid" 2>/dev/null; do
                     sleep .1
                 done
                 [[ -e dns-ready ]] || { echo "Could not start the split DNS relay." >&2; exit 1; }
-                ip route add "$dns_address" via "$peer" dev "$host_link"
-                dns_published=true
-                printf '%s\n' "${dns_address%/*}" > "$runtime/relay-$profile"
+                publish_dns
             fi
             chain_start
             apply_routes

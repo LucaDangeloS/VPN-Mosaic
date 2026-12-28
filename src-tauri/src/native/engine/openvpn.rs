@@ -547,7 +547,7 @@ pub(super) fn connect(start: &Start, raw: &str, ui: &mut EngineUi, control: &Rec
                 out.send(json!({"planApplied":plan.version}));
                 out.status("connected", &network.summary());
             }
-            Ok(Control::Mode(mode)) if matches!(mode.as_str(), "split" | "full") => {
+            Ok(Control::Mode(mode)) if matches!(mode.as_str(), "off" | "split" | "full") => {
                 match network.apply(&routes, dns.as_ref(), &mode) {
                     Ok(()) => out.status("connected", &network.summary()),
                     Err(error) => out.status("connected", &format!("{} {error}", network.summary())),

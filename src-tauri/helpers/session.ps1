@@ -25,6 +25,8 @@ $linuxModePath = Join-Path $Session 'linux-mode.txt'
 $fullRoutes = @()
 $catchAll = $null
 $appliedMode = 'split'
+$trafficOff = $false
+$seenLinuxMode = ''
 $splitDetail = ''
 $chainRule = $null
 $foundRule = $null
@@ -65,6 +67,7 @@ function Get-ForeignFullTunnel {
 function Sync-Routes([switch]$Initial) {
     $listing = Join-Path $Session 'linux-routes.txt'
     $wanted = @("$(Read-Text $listing)" -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($script:trafficOff) { $wanted = @() }
     foreach ($prefix in @($script:planRoutes.Keys)) {
         if ($prefix -notin $wanted) {
             Remove-NetRoute -InputObject $script:planRoutes[$prefix] -Confirm:$false -ErrorAction SilentlyContinue
@@ -132,7 +135,7 @@ function Sync-ChainRule([switch]$Off) {
     $servers = @()
     $addressPath = Join-Path $Session 'chain-address.txt'
     $orderPath = Join-Path $sessionsPath 'dns-chain.json'
-    if (-not $Off -and $script:appliedMode -eq 'split' -and (Test-File $addressPath) -and (Test-File $orderPath)) {
+    if (-not $Off -and -not $script:trafficOff -and $script:appliedMode -eq 'split' -and (Test-File $addressPath) -and (Test-File $orderPath)) {
         $order = @()
         try { $order = @((Read-Text $orderPath | ConvertFrom-Json).order) } catch { }
         $folders = @(Invoke-AsUser { Get-ChildItem -LiteralPath $sessionsPath -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName })
@@ -164,7 +167,7 @@ function Sync-FoundRule([switch]$Off) {
     $names = @()
     $listPath = Join-Path $Session 'chain-names.txt'
     $resolver = if ($request -and $request.dns -and $request.dns.address) { ($request.dns.address -split '/')[0] } else { '' }
-    if (-not $Off -and $resolver -match '^\d{1,3}(\.\d{1,3}){3}$' -and (Test-File $listPath)) {
+    if (-not $Off -and -not $script:trafficOff -and $resolver -match '^\d{1,3}(\.\d{1,3}){3}$' -and (Test-File $listPath)) {
         $suffixes = @($request.dns.suffixes)
         $ours = if ($script:foundRule) { @($script:foundRule.Namespace) } else { @() }
         $taken = @(Get-DnsClientNrptRule | Where-Object { $_.Name -ne $script:foundRule.Name } | ForEach-Object { $_.Namespace })
@@ -199,17 +202,53 @@ function Remove-FullTunnel {
     $script:fullRoutes = @()
 }
 
-# split: only the planned routes. full: all Windows traffic through this VPN (0.0.0.0/1 and
+# The split DNS rule: this VPN's domains go to its relay.
+function Add-SplitDns([switch]$Resume) {
+    if ($script:dnsRule -or -not $request.dns -or -not @($request.dns.suffixes).Count) { return }
+    $namespaces = @($request.dns.suffixes | ForEach-Object { $_; ".$_" })
+    $taken = @(Get-DnsClientNrptRule | ForEach-Object { $_.Namespace })
+    # Group policies are checked at connect. Later, this list can still name our own removed rule.
+    if (-not $Resume) { $taken += @(Get-DnsClientNrptPolicy -Effective | ForEach-Object { $_.Namespace }) }
+    foreach ($name in $namespaces) {
+        if ($taken -contains $name) {
+            throw "A Windows DNS policy already owns $name. Choose a different suffix or resolve the existing rule."
+        }
+    }
+    $resolver = ($request.dns.address -split '/')[0]
+    $script:dnsRule = Add-DnsClientNrptRule -Namespace $namespaces -NameServers @($resolver) -DisplayName "VPNMosaic $($request.profile)" -PassThru
+    Clear-DnsClientCache
+}
+
+function Remove-SplitDns {
+    if (-not $script:dnsRule) { return }
+    Remove-DnsClientNrptRule -Name $script:dnsRule.Name -Force -ErrorAction Stop
+    $script:dnsRule = $null
+    Clear-DnsClientCache
+}
+
+# off: the tunnel stays connected without any Windows route or DNS rule (except the gateway's own
+# route). split: only the planned routes. full: all Windows traffic through this VPN (0.0.0.0/1 and
 # 128.0.0.0/1, more specific than any default route) and all DNS through its relay. learn: full,
 # while WSL records the destinations and names for the app to suggest as split settings.
 function Set-TunnelMode([string]$Mode) {
-    if ($Mode -notin 'full', 'learn') { $Mode = 'split' }
+    if ($Mode -notin 'off', 'full', 'learn') { $Mode = 'split' }
     $note = ''
-    if ($Mode -ne 'split' -and -not $script:fullRoutes.Count) {
+    if ($Mode -eq 'off') {
+        $script:trafficOff = $true
+        Sync-ChainRule -Off
+        Sync-FoundRule -Off
+        Remove-SplitDns
+        Sync-Routes
+    } elseif ($script:trafficOff) {
+        $script:trafficOff = $false
+        Sync-Routes
+        try { Add-SplitDns -Resume } catch { $note = " $($_.Exception.Message)" }
+    }
+    if ($Mode -in 'full', 'learn' -and -not $script:fullRoutes.Count) {
         $taken = Get-ForeignFullTunnel
         if ($taken) {
             $Mode = 'split'
-            $note = " Another VPN carries all traffic ($taken). Split tunnel keeps both working."
+            $note += " Another VPN carries all traffic ($taken). Split tunnel keeps both working."
             Write-Text $modePath 'split'
         } else {
             Sync-ChainRule -Off
@@ -222,19 +261,20 @@ function Set-TunnelMode([string]$Mode) {
                     $script:catchAll = Add-DnsClientNrptRule -Namespace '.' -NameServers @(($request.dns.address -split '/')[0]) `
                         -DisplayName "VPNMosaic $($request.profile) full tunnel" -PassThru
                 } catch {
-                    $note = " Windows keeps its own DNS: $($_.Exception.Message)"
+                    $note += " Windows keeps its own DNS: $($_.Exception.Message)"
                 }
             } else {
-                $note = ' Windows keeps its own DNS.'
+                $note += ' Windows keeps its own DNS.'
             }
             Clear-DnsClientCache
         }
-    } elseif ($Mode -eq 'split' -and $script:fullRoutes.Count) {
+    } elseif ($Mode -in 'off', 'split' -and $script:fullRoutes.Count) {
         Remove-FullTunnel
     }
     $script:appliedMode = $Mode
     Write-Text $modeAckPath $Mode
     $detail = switch ($Mode) {
+        'off' { 'Traffic is off. The VPN stays connected.' }
         'full' { 'All traffic and DNS go through this VPN.' }
         'learn' { 'All traffic goes through this VPN. Recording routes and names.' }
         default { $script:splitDetail }
@@ -341,19 +381,7 @@ try {
         # Recorded so a crash can be cleaned up without touching another client's route.
         Write-Text (Join-Path $Session 'gateway-route.txt') "$gatewayPrefix $($uplink.NextHop) $($uplink.InterfaceIndex)"
     }
-    if ($request.dns -and @($request.dns.suffixes).Count) {
-        $namespaces = @($request.dns.suffixes | ForEach-Object { $_; ".$_" })
-        $configured = @(Get-DnsClientNrptRule | ForEach-Object { $_.Namespace })
-        $effective = @(Get-DnsClientNrptPolicy -Effective | ForEach-Object { $_.Namespace })
-        foreach ($name in $namespaces) {
-            if ($configured -contains $name -or $effective -contains $name) {
-                throw "A Windows DNS policy already owns $name. Choose a different suffix or resolve the existing rule."
-            }
-        }
-        $resolver = ($request.dns.address -split '/')[0]
-        $dnsRule = Add-DnsClientNrptRule -Namespace $namespaces -NameServers @($resolver) -DisplayName "VPNMosaic $($request.profile)" -PassThru
-        Clear-DnsClientCache
-    }
+    Add-SplitDns
     $splitDetail = if ($dnsRule) { 'Routes and split DNS active.' }
         elseif (@($request.mappings).Count) { 'Routes active.' }
         else { 'No routes yet. Use Full or Learn.' }
@@ -364,15 +392,23 @@ try {
     try { Sync-ChainRule } catch { Write-Host "Could not set the DNS chain: $($_.Exception.Message)" }
     while (-not $child.HasExited -and -not (Test-File $stopPath) -and -not (Test-File $endingPath)) {
         $wanted = "$(Read-Text $modePath)".Trim()
-        if ($wanted -notin 'full', 'learn') { $wanted = 'split' }
+        if ($wanted -notin 'off', 'full', 'learn') { $wanted = 'split' }
         $linuxMode = "$(Read-Text $linuxModePath)".Trim()
         # Windows sends everything to WSL only once WSL took it on (it refuses a VPN without an
         # internet route, and falls back from learn to full when the learner fails).
-        $target = if ($wanted -eq 'split') { 'split' } elseif ($linuxMode -in 'full', 'learn') { $linuxMode } else { $null }
+        # Off applies at once; leaving it waits until WSL published its routes again.
+        $target = if ($wanted -eq 'off') { 'off' }
+            elseif ($wanted -eq 'split') { if ($appliedMode -ne 'off' -or $linuxMode -eq 'split') { 'split' } else { $null } }
+            elseif ($linuxMode -in 'full', 'learn') { $linuxMode } else { $null }
         if ($target -and $target -ne $appliedMode) {
             try { Set-TunnelMode $target } catch { Set-Status connected "Could not switch the tunnel mode. $($_.Exception.Message)" }
         }
+        # WSL publishes or withdraws its routes with each switch to or from off.
+        if ($linuxMode -ne $seenLinuxMode) {
+            try { Sync-Routes; $seenLinuxMode = $linuxMode } catch { Write-Host "Could not apply the routes: $($_.Exception.Message)" }
+        }
         if ($linuxMode -eq 'refused') {
+            if ($appliedMode -eq 'off') { try { Set-TunnelMode 'split' } catch { Write-Host $_.Exception.Message } }
             Write-Text $linuxModePath 'split'
             Set-Status connected "$splitDetail This VPN has no internet route: staying in Split."
         }
@@ -390,7 +426,7 @@ try {
             try { Sync-HostsCopy } catch { Write-Host "Could not copy the hosts file: $($_.Exception.Message)" }
         }
         # Every 10 s in full or learn mode: yield to another VPN client that took all traffic.
-        if ($appliedMode -ne 'split' -and $foreignCheck.Elapsed.TotalSeconds -ge 10) {
+        if ($appliedMode -in 'full', 'learn' -and $foreignCheck.Elapsed.TotalSeconds -ge 10) {
             $foreignCheck.Restart()
             $taken = Get-ForeignFullTunnel
             if ($taken) {
@@ -418,14 +454,7 @@ try {
             $failure = "Could not remove the full tunnel routes. $($_.Exception.Message)"
         }
         try { Remove-File $modeAckPath } catch { }
-        if ($dnsRule) {
-            try {
-                Remove-DnsClientNrptRule -Name $dnsRule.Name -Force -ErrorAction Stop
-                Clear-DnsClientCache
-            } catch {
-                $failure = "Could not remove the VPNMosaic DNS policy. $($_.Exception.Message)"
-            }
-        }
+        try { Remove-SplitDns } catch { $failure = "Could not remove the VPNMosaic DNS policy. $($_.Exception.Message)" }
         $routesLeft = $false
         foreach ($route in @($routes) + @($planRoutes.Values)) {
             try {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Pause, Play, Trash2 } from "lucide-react";
-import { t, tr } from "./i18n";
+import { modeText, t, tr } from "./i18n";
 import { stateNames, toneOf, type Profile, type ProfileId, type Mapping } from "./types";
 
 const categories = ["Connection", "Sign-in", "Routes", "DNS", "Errors"] as const;
@@ -31,7 +31,7 @@ export function useEvents(profiles: Profile[], mappings: Mapping[] | undefined) 
       const old = before?.profile;
       const record = (category: Category, detail: string) => changes.push({ profile: id, name, time, category, detail });
       if (managed.state !== old?.managed.state || managed.mode !== old?.managed.mode || managed.detail !== old?.managed.detail) {
-        const status = t(stateNames[managed.state]) + (managed.mode && managed.state === "connected" ? " · " + t(managed.mode) : "");
+        const status = t(stateNames[managed.state]) + (managed.mode && managed.state === "connected" ? " · " + modeText(managed.mode) : "");
         record(managed.state === "failed" ? "Errors" : "Connection", status + (managed.detail ? " — " + tr(managed.detail) : ""));
       }
       if (managed.prompt && managed.prompt.kind !== old?.managed.prompt?.kind) record("Sign-in", t("Needs input"));

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ArrowUpRight, ChevronDown, Waypoints } from "lucide-react";
 import { InspectionView, useInspection } from "./Destinations";
 import { useCallback, useEffect, useState } from "react";
-import { t, tr } from "./i18n";
+import { modeText, t, tr } from "./i18n";
 import { Sparkline } from "./Traffic";
 import { duration, rate, stateNames, toneOf, type OverviewRow, type Recent, type Traffic } from "./types";
 
@@ -93,7 +93,7 @@ export function TrayWindow({ enabled }: { enabled: boolean }) {
                 </button>
                 <div className="tray-state">
                   {session.prompt ? t("Needs input") : stuck ? <span className="warn">{t("Not responding")}</span> : session.reconnect ? t("Reconnecting") : t(stateNames[session.state])}
-                  {session.state === "connected" && session.mode && ` · ${t(session.mode)}`}
+                  {session.state === "connected" && session.mode && ` · ${modeText(session.mode)}`}
                   {flow?.connectedSince && session.state === "connected" && ` · ${duration(now / 1000 - flow.connectedSince)}`}
                 </div>
                 {session.state === "connected" && flow && (

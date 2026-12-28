@@ -107,6 +107,8 @@ const es: Record<string, string> = {
   "split": "dividido",
   "full": "completo",
   "learn": "aprender",
+  "traffic off": "tráfico desactivado",
+  "Nothing. The VPN stays connected": "Nada. La VPN sigue conectada",
   "Its ranges and domains only": "Solo sus rangos y dominios",
   "All traffic and DNS": "Todo el tráfico y DNS",
   "Full, and records what you use": "Completo, y registra lo que usas",
@@ -264,7 +266,7 @@ const es: Record<string, string> = {
   "Close": "Cerrar",
   "never via this VPN": "nunca por esta VPN",
   "Connection": "Conexión",
-  "No internet route: Split only.": "Sin ruta a internet: solo Dividido.",
+  "No internet route: Full and Learn are unavailable.": "Sin ruta a internet: Completo y Aprender no están disponibles.",
   "This VPN has no internet route: it only carries its own ranges.": "Esta VPN no tiene ruta a internet: solo lleva sus propios rangos.",
   "Use Split.": "Usa Dividido.",
   "All ranges": "Todos los rangos",
@@ -429,6 +431,10 @@ const es: Record<string, string> = {
   "Recording routes and names.": "Registrando rutas y nombres.",
   "Routes and split DNS active.": "Rutas y DNS dividido activos.",
   "Routes active.": "Rutas activas.",
+  "Traffic is off.": "El tráfico está desactivado.",
+  "The VPN stays connected.": "La VPN sigue conectada.",
+  "This VPN's traffic is off.": "El tráfico de esta VPN está desactivado.",
+  "Switch it to Split first.": "Cámbiala antes a Dividido.",
   "No routes yet.": "Sin rutas todavía.",
   "Use Full or Learn.": "Usa Completo o Aprender.",
   "Windows keeps its own DNS.": "Windows mantiene su propio DNS.",
@@ -475,6 +481,11 @@ export function resolve(saved: string, installer: string | null): Language {
 export function t(text: string, values: Record<string, string | number> = {}): string {
   const template = current === "es" ? es[text] ?? text : text;
   return template.replace(/\{(\w+)\}/g, (match, name: string) => name in values ? String(values[name]) : match);
+}
+
+/** A tunnel mode as part of a session's state line. */
+export function modeText(mode: string): string {
+  return mode === "off" ? t("traffic off") : t(mode);
 }
 
 export function count(n: number, one: string, many: string): string {

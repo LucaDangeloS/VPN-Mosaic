@@ -155,15 +155,18 @@ Manual settings complement detection:
 
 Clear the option to use only the manual settings, as in previous versions.
 
-## Split, full, and learn modes
+## Off, split, full, and learn modes
 
 A connected profile shows whether the gateway offers a full or a split tunnel, and lets you choose what Windows sends through it:
 
 | Mode | Windows routes | DNS |
 |---|---|---|
+| **Off** | None: the VPN stays connected but carries no Windows traffic | Windows' own DNS |
 | **Split** (default on every connect) | Planned routes only (detected + manual) | Configured suffixes only |
 | **Full** | Everything, via `0.0.0.0/1` and `128.0.0.0/1` to WSL | All names, via a catch-all NRPT rule to the VPN's DNS relay |
 | **Learn** | As Full | As Full, and records what you use |
+
+**Off** pauses a VPN without signing in again. Choose another mode to resume. Connections opened through the VPN break when you switch it off. The gateway may end a session that stays idle; **Keep alive** helps to prevent that.
 
 Learning is automatic and applies live, also in Split:
 

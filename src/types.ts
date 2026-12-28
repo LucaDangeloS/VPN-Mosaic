@@ -8,7 +8,7 @@ export type State = "idle" | "starting" | "connected" | "stopping" | "failed";
 export const stateNames: Record<State, string> = {
   idle: "Offline", starting: "Connecting", connected: "Online", stopping: "Disconnecting", failed: "Failed",
 };
-export type TunnelMode = "split" | "full" | "learn";
+export type TunnelMode = "off" | "split" | "full" | "learn";
 /** Where a connection's tunnel runs. */
 export type Backend = "wsl" | "native";
 export type Backends = { wsl: boolean; native: boolean; helper: boolean; preferred: Backend };

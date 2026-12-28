@@ -632,7 +632,8 @@ impl Reconnect {
     }
 }
 
-const MODES: [&str; 3] = ["split", "full", "learn"];
+/// off keeps the tunnel connected without sending anything through it.
+const MODES: [&str; 4] = ["off", "split", "full", "learn"];
 
 /// An automatically learned range, with the traffic and hosts behind it.
 #[derive(Debug, Serialize, PartialEq)]
@@ -1608,11 +1609,11 @@ impl Controller {
         fs::write(folder.join("plan-ready"), "").map_err(|e| e.to_string())
     }
 
-    /// Asks the running session to switch between split, full and learn. The elevated Windows
+    /// Asks the running session to switch between off, split, full and learn. The elevated Windows
     /// helper and the WSL helper both watch tunnel-mode.txt; windows-mode.txt confirms the switch.
     fn set_mode(&self, profile: Profile, mode: &str) -> Result<()> {
         if !MODES.contains(&mode) {
-            return Err("Choose split, full or learn.".into());
+            return Err("Choose off, split, full or learn.".into());
         }
         if mode == "learn" && self.backend_of(profile) == Some(Backend::Native) {
             return Err("Learn mode needs the WSL 2 backend.".into());
@@ -1620,7 +1621,7 @@ impl Controller {
         if self.session(profile).state != "connected" {
             return Err("Connect this profile before changing its tunnel mode.".into());
         }
-        if mode != "split" {
+        if matches!(mode, "full" | "learn") {
             // A split-only gateway (it pushed routes, none of them a default) drops internet
             // traffic: full or learn would cut Windows off. session.sh enforces the same rule.
             let settings = self.settings()?;
@@ -2349,6 +2350,8 @@ struct Paths {
     /// (profile, Windows-side range, range on the VPN's network).
     mappings: Vec<(Profile, Cidr, Cidr)>,
     full: Option<Profile>,
+    /// Connected, with their traffic switched off.
+    off: HashSet<Profile>,
     /// Address on a VPN's network → the name its DNS relay answered with it.
     names: HashMap<(Profile, Ipv4Addr), String>,
     table: Vec<(Cidr, String, String)>,
@@ -2442,7 +2445,7 @@ struct Inspection {
 
 impl Controller {
     fn paths(&self) -> Paths {
-        let mut paths = Paths { hops: Vec::new(), native: HashSet::new(), mappings: Vec::new(), full: None, names: HashMap::new(), table: Vec::new() };
+        let mut paths = Paths { hops: Vec::new(), native: HashSet::new(), mappings: Vec::new(), full: None, off: HashSet::new(), names: HashMap::new(), table: Vec::new() };
         for profile in self.folder_profiles() {
             let session = self.session(profile);
             if session.state != "connected" {
@@ -2458,7 +2461,10 @@ impl Controller {
             if matches!(session.mode.as_deref(), Some("full" | "learn")) {
                 paths.full = Some(profile);
             }
-            if let Ok(Some(request)) = read_json::<Request>(&folder.join("request.json")) {
+            if session.mode.as_deref() == Some("off") {
+                // Its plan is kept but carries nothing.
+                paths.off.insert(profile);
+            } else if let Ok(Some(request)) = read_json::<Request>(&folder.join("request.json")) {
                 paths.mappings.extend(request.mappings.iter().filter_map(|mapping| {
                     Some((profile, mapping.access_cidr().parse().ok()?, mapping.original.parse().ok()?))
                 }));
@@ -2630,7 +2636,7 @@ impl Controller {
             let routes_it = connection.is_some_and(|connection| connection.networks().iter()
                 .chain(connection.detected.networks.iter().filter_map(|net| net.parse::<Cidr>().ok()).collect::<Vec<_>>().iter())
                 .any(|net| net.contains(Cidr::host(target))));
-            Candidate { profile: *profile, eligible: carries_all || routes_it }
+            Candidate { profile: *profile, eligible: !paths.off.contains(profile) && (carries_all || routes_it) }
         }).collect();
         let rule_cidr = Cidr::host(address).to_string();
         let session_rules = self.session_rules.lock().map(|rules| rules.iter().flat_map(|(profile, (always, never))| {
@@ -2679,8 +2685,12 @@ impl Controller {
         };
         match action {
             "via" => {
-                if self.session(profile).state != "connected" {
+                let session = self.session(profile);
+                if session.state != "connected" {
                     return Err("Connect this VPN before routing through it.".into());
+                }
+                if session.mode.as_deref() == Some("off") {
+                    return Err("This VPN's traffic is off. Switch it to Split first.".into());
                 }
                 remove(&mut affected, None)?;
                 self.session_rules.lock().map_err(|e| e.to_string())?.entry(profile).or_default().0.push(cidr.clone());
@@ -3438,7 +3448,7 @@ fn preferences(state: AppState<'_>) -> Result<Preferences> {
 
 #[tauri::command]
 async fn save_preferences(app: tauri::AppHandle, state: AppState<'_>, preferences: Preferences) -> Result<()> {
-    if !MODES.contains(&preferences.default_mode.as_str()) {
+    if !matches!(preferences.default_mode.as_str(), "split" | "full" | "learn") {
         return Err("Choose split, full or learn.".into());
     }
     if !matches!(preferences.language.as_str(), "" | "en" | "es") {
@@ -4409,6 +4419,27 @@ mod tests {
     }
 
     #[test]
+    fn traffic_can_be_switched_off_while_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::new(dir.path().to_path_buf());
+        // A split-only gateway: off is allowed, full is not.
+        let detected = Detected { networks: vec!["10.42.0.0/16".into()], ..Default::default() };
+        controller.save(&Settings { connections: vec![connection(vpn(1), &[], detected, true)], ..Default::default() }).unwrap();
+        let folder = controller.location(vpn(1));
+        fs::create_dir_all(&folder).unwrap();
+        assert!(controller.set_mode(vpn(1), "off").is_err());
+        fs::write(folder.join("status.txt"), "connected\nRoutes active.").unwrap();
+        controller.set_mode(vpn(1), "off").unwrap();
+        assert_eq!(fs::read_to_string(folder.join("tunnel-mode.txt")).unwrap(), "off");
+        assert!(controller.set_mode(vpn(1), "full").is_err());
+        fs::write(folder.join("windows-mode.txt"), "off").unwrap();
+        assert_eq!(controller.session(vpn(1)).mode.as_deref(), Some("off"));
+        assert!(controller.paths().off.contains(&vpn(1)));
+        assert!(controller.route_via(vpn(1), "10.42.0.9", "via").unwrap_err().contains("traffic is off"));
+        controller.set_mode(vpn(1), "split").unwrap();
+    }
+
+    #[test]
     fn groups_keep_distinct_names_and_saved_members() {
         let saved = [connection(vpn(1), &[], Detected::default(), true), connection(vpn(3), &[], Detected::default(), true)];
         let group = |name: &str, members: &[u16]| Group { name: name.into(), members: members.iter().map(|id| vpn(*id)).collect() };
@@ -4503,6 +4534,7 @@ mod tests {
         let network: Cidr = "10.42.0.0/16".parse().unwrap();
         let address = "10.42.0.18".parse().unwrap();
         let mut paths = Paths {
+            off: HashSet::new(),
             hops: Vec::new(),
             native: HashSet::from([vpn(1)]),
             mappings: vec![(vpn(1), network, network)],
@@ -4523,6 +4555,7 @@ mod tests {
         let lab_alias: Cidr = "172.30.0.0/16".parse().unwrap();
         assert_eq!(translate("10.42.0.18".parse().unwrap(), office, lab_alias), "172.30.0.18".parse::<Ipv4Addr>().unwrap());
         let paths = Paths {
+            off: HashSet::new(),
             hops: Vec::new(),
             native: HashSet::new(),
             mappings: vec![(vpn(1), office, office), (vpn(2), lab_alias, office)],

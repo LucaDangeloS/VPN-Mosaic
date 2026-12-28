@@ -423,7 +423,7 @@ fn connected(
                 Ok(Control::Plan(None)) => (),
                 Ok(Control::Mode(mode)) => {
                     let result = match mode.as_str() {
-                        "split" | "full" => network.apply(routes, dns.as_ref(), &mode),
+                        "off" | "split" | "full" => network.apply(routes, dns.as_ref(), &mode),
                         _ => Err("Learn mode needs the WSL 2 backend; staying in the current mode.".into()),
                     };
                     match result {
@@ -513,12 +513,33 @@ fn contains(route: Route, address: Ipv4Addr) -> bool {
     u32::from(address) & mask == u32::from(route.network)
 }
 
+/// What the adapter should carry: nothing in off mode, else the planned ranges, the DNS servers
+/// outside them, and in full mode everything.
+fn wanted_routes(routes: &BTreeSet<Route>, dns: Option<&Dns>, mode: &str) -> BTreeSet<Route> {
+    if mode == "off" {
+        return BTreeSet::new();
+    }
+    let mut wanted = routes.clone();
+    for server in dns.iter().flat_map(|dns| &dns.servers) {
+        if !wanted.iter().any(|route| contains(*route, *server)) {
+            wanted.insert(Route { network: *server, prefix: 32 });
+        }
+    }
+    if mode == "full" {
+        wanted.extend(HALVES);
+    }
+    wanted
+}
+
 impl Network {
     fn new(profile: &str, luid: windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH, gateway: Ipv4Addr, out: Out) -> Self {
         Self { profile: profile.to_owned(), luid, gateway, installed: BTreeSet::new(), pinned_gateway: None, rules: Vec::new(), mode: "split".into(), out }
     }
 
     fn summary(&self) -> String {
+        if self.mode == "off" {
+            return "Traffic is off. The VPN stays connected.".into();
+        }
         let ranges = self.installed.iter().filter(|route| !HALVES.contains(route)).count();
         let what = if self.mode == "full" { "Full tunnel".to_owned() } else { format!("{ranges} ranges") };
         format!("Native Windows: {what} through the VPN.")
@@ -539,17 +560,8 @@ impl Network {
                 return Err(format!("Another VPN already carries all traffic ({other})."));
             }
         }
-        let mut wanted = routes.clone();
-        if let Some(dns) = dns {
-            for server in &dns.servers {
-                if !wanted.iter().any(|route| contains(*route, *server)) {
-                    wanted.insert(Route { network: *server, prefix: 32 });
-                }
-            }
-        }
-        if mode == "full" {
-            wanted.extend(HALVES);
-        }
+        let mut wanted = wanted_routes(routes, dns, &mode);
+        let dns = dns.filter(|_| mode != "off");
         // The gateway itself must keep using the uplink, or the tunnel would carry itself.
         let gateway_inside = wanted.iter().any(|route| contains(*route, self.gateway));
         if gateway_inside && self.pinned_gateway.is_none() {
@@ -562,7 +574,7 @@ impl Network {
                 }
                 _ => {
                     if mode == "full" {
-                        mode = self.mode.clone();
+                        mode = "split".into();
                         wanted.retain(|route| !HALVES.contains(route));
                     }
                     wanted.retain(|route| !contains(*route, self.gateway));
@@ -655,5 +667,14 @@ mod tests {
         assert!(checked(&["10.0.0.1/8".into()], None).is_err());
         assert!(contains("10.0.0.0/8".parse().unwrap(), Ipv4Addr::new(10, 9, 8, 7)));
         assert!(!contains(HALVES[1], Ipv4Addr::new(10, 9, 8, 7)));
+    }
+
+    #[test]
+    fn traffic_off_routes_nothing_and_keeps_the_plan() {
+        let (routes, dns) = checked(&["192.168.56.0/24".into()],
+            Some(Dns { servers: vec![Ipv4Addr::new(10, 0, 0, 53)], suffixes: vec![] })).unwrap();
+        assert!(wanted_routes(&routes, dns.as_ref(), "off").is_empty());
+        assert_eq!(wanted_routes(&routes, dns.as_ref(), "split").len(), 2);
+        assert_eq!(wanted_routes(&routes, dns.as_ref(), "full").len(), 4);
     }
 }

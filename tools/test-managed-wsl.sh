@@ -394,8 +394,40 @@ printf 'full' > "$work/auto/tunnel-mode.txt"
 wait_mode full
 check_http primary 10.99.5.5
 echo 'PASS: split keeps only planned routes; full carries everything again'
+
+# Off: the tunnel stays up while WSL publishes nothing, also after a re-plan; split restores it.
+planned_reachable() {
+    ip netns exec test-uplink curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 http://10.250.0.2:8080/ >/dev/null 2>&1
+}
+published_before=$(sort "$work/auto/linux-routes.txt")
+printf 'off' > "$work/auto/tunnel-mode.txt"
+wait_mode off
+off_is_off() {
+    if planned_reachable || unplanned_reachable; then echo "FAIL: off still carries traffic $1" >&2; exit 1; fi
+    [[ ! -s $work/auto/linux-routes.txt && ! -e /run/vpnrelay-desktop/relay-vpn1 && -z $(ip route show 10.250.10.1/32) &&
+        -z $(ip route show 10.250.0.0/24) && -z $(ip rule show priority 21011) ]] ||
+        { echo "FAIL: off left routes or the DNS relay published $1" >&2; exit 1; }
+}
+off_is_off 'after the switch'
+printf '40' > "$work/auto/plan-update"
+for tries in {1..40}; do [[ $(cat "$work/auto/linux-plan.txt" 2>/dev/null) == 40 ]] && break; sleep .1; done
+[[ $(cat "$work/auto/linux-plan.txt" 2>/dev/null) == 40 ]] || { echo 'FAIL: no plan acknowledgement while off' >&2; exit 1; }
+off_is_off 'after a re-plan'
+[[ -n $(ip -n vpnrelay-vpn1 -4 addr show dev vr-tunnel) && ! -e $work/auto/linux-ending ]] ||
+    { echo 'FAIL: off ended the tunnel' >&2; exit 1; }
+ip -n vpnrelay-vpn1 route del default
+printf 'full' > "$work/auto/tunnel-mode.txt"
+wait_mode refused
+[[ $(sort "$work/auto/linux-routes.txt") == "$published_before" ]] || { echo 'FAIL: refused full did not return to split' >&2; exit 1; }
+ip -n vpnrelay-vpn1 route add $default_route
+printf 'off' > "$work/auto/tunnel-mode.txt"
+wait_mode off
 printf 'split' > "$work/auto/tunnel-mode.txt"
 wait_mode split
+[[ $(sort "$work/auto/linux-routes.txt") == "$published_before" && -e /run/vpnrelay-desktop/relay-vpn1 ]] ||
+    { echo 'FAIL: split did not restore the routes' >&2; exit 1; }
+check_http primary 10.250.0.2
+echo 'PASS: off carries nothing and keeps the tunnel; split restores routes and DNS'
 
 # Live re-plan, as the app does when another VPN appears or learning merges ranges: 192.168.56.0/24
 # moves from alias 10.250.0.0/24 to 172.30.0.0/24, 10.99.0.0/16 is added natively, and one planned

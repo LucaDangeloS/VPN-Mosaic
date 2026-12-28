@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowDownLeft, ArrowUpRight, ChevronRight, Monitor, Plus, SquareTerminal, ArrowRightLeft, Shield, ShieldCheck } from "lucide-react";
-import { count, t } from "./i18n";
+import { count, modeText, t } from "./i18n";
 import { TrafficChart } from "./Traffic";
 import { bytes, rate, stateNames, toneOf, type Mapping, type Profile, type ProfileId, type Traffic } from "./types";
 
@@ -111,7 +111,7 @@ export function Overview({ profiles, traffic, mappings, open, add }: Props) {
                             <button className="branch-session" title={name + " · " + gateway} onClick={() => open(id)}>
                               <span className="tunnel-icon">{connected ? <ShieldCheck size={18} /> : <Shield size={18} />}</span>
                               <span className="branch-name"><b>{name}</b>
-                                <small>{status}{connected && managed.mode && " · " + t(managed.mode)}</small>
+                                <small>{status}{connected && managed.mode && " · " + modeText(managed.mode)}</small>
                               </span>
                               {flow && <span className="flow-speed">↓ {rate(flow.down)}<br />↑ {rate(flow.up)}</span>}
                             </button>

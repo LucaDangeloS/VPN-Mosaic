@@ -9,7 +9,7 @@ VPNMosaic is a desktop app for Fortinet SSL VPN and OpenVPN. Each connection run
 ## Features
 
 - **Overlapping networks**: translates only the part of a range that collides, and keeps the alias between sessions.
-- **Split, full and learn modes**, with split DNS for each VPN.
+- **Split, full and learn modes**, with split DNS for each VPN. **Off** pauses a VPN's traffic without disconnecting it.
 - **Sign-in**: password, one-time codes, client certificates (including encrypted keys) and browser sign-in (SAML / SSO).
 - **Strict certificate checks**: you approve a Fortinet gateway's exact certificate; OpenVPN profiles must verify their server.
 - **Reconnection** after an unexpected drop, and **groups** that connect several VPNs one after another.

@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { AddressMap, blocksOf, type RangeAction } from "./AddressMap";
 import { AboutDialog, DnsOrder, SettingsWindow, applyTheme, storedTheme, type DnsLevel, type Preferences } from "./Dialogs";
 import { DestinationsPage } from "./Destinations";
-import { count, resolve, setLanguage, t, tr } from "./i18n";
+import { count, modeText, resolve, setLanguage, t, tr } from "./i18n";
 import { listen } from "@tauri-apps/api/event";
 import { block, format, parse } from "./cidr";
 import { TrafficPanel } from "./Traffic";
@@ -31,6 +31,7 @@ type Draft = {
 };
 
 const modes: { id: TunnelMode; name: string; text: string }[] = [
+  { id: "off", name: "Off", text: "Nothing. The VPN stays connected" },
   { id: "split", name: "Split", text: "Its ranges and domains only" },
   { id: "full", name: "Full", text: "All traffic and DNS" },
   { id: "learn", name: "Learn", text: "Full, and records what you use" },
@@ -281,7 +282,7 @@ function App() {
               {profile.managed.prompt ? t("Needs input") : profile.external ? profile.externalLabel
                 : profile.managed.reconnect ? t("Reconnecting")
                 : stateName(profile.managed.state) + (profile.managed.mode && profile.managed.state === "connected"
-                  ? ` · ${t(profile.managed.mode)}` : "")}
+                  ? ` · ${modeText(profile.managed.mode)}` : "")}
               {profile.managed.state === "connected" && !profile.managed.prompt && (() => {
                 const flow = traffic.find((entry) => entry.profile === profile.id);
                 return flow && flow.down !== null ? <> · <span style={{ whiteSpace: "nowrap" }}>↓{rate(flow.down)}</span></> : null;
@@ -438,7 +439,7 @@ function ProfilePage({ profile, snapshot, tab, setTab, busy, perform, refresh, r
           <p className="eyebrow">
             <i className={`led ${external ? "connected" : managed.state}`} />
             {external ? profile.externalLabel : stateName(managed.state)}
-            {managed.state === "connected" && managed.mode && <> · {t("{mode} tunnel", { mode: t(modes.find((mode) => mode.id === managed.mode)?.name ?? "") })}</>}
+            {managed.state === "connected" && managed.mode && <> · {managed.mode === "off" ? t("traffic off") : t("{mode} tunnel", { mode: t(modes.find((mode) => mode.id === managed.mode)?.name ?? "") })}</>}
           </p>
           <h1>{profile.name}</h1>
           <code className="quiet">{profile.gateway}</code>
@@ -596,7 +597,7 @@ function SessionTab({ profile, mappings, review, busy, perform, connect, setRevi
             {modes.map((mode) => (
               <button key={mode.id} role="radio" aria-checked={managed.mode === mode.id}
                 className={"mode" + (managed.mode === mode.id ? " on" : "")}
-                disabled={Boolean(busy) || (splitOnly && mode.id !== "split") || (native && mode.id === "learn")}
+                disabled={Boolean(busy) || (splitOnly && (mode.id === "full" || mode.id === "learn")) || (native && mode.id === "learn")}
                 onClick={() => managed.mode !== mode.id && void perform(id, async () => {
                   await invoke("set_tunnel_mode", { profile: id, mode: mode.id });
                 })}>
@@ -604,7 +605,7 @@ function SessionTab({ profile, mappings, review, busy, perform, connect, setRevi
               </button>
             ))}
           </div>
-          {splitOnly && <p className="quiet">{t("No internet route: Split only.")}</p>}
+          {splitOnly && <p className="quiet">{t("No internet route: Full and Learn are unavailable.")}</p>}
           {native && !splitOnly && <p className="quiet">{t("Learn mode needs the WSL 2 backend.")}</p>}
         </section>
       )}
