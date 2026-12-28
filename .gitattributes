@@ -1,0 +1,10 @@
+* text=auto
+# WSL helpers are embedded in the app and must keep LF endings.
+*.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.dll binary
+*.der binary
+*.png binary
+*.ico binary
+*.icns binary

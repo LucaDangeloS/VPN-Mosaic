@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "Desktop window for reviewing and managing VPNRelay profiles.",
+  "windows": ["main", "settings", "tray"],
+  "permissions": ["core:default"]
+}

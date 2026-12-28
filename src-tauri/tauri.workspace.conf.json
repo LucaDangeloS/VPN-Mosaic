@@ -1,0 +1,15 @@
+{
+  "productName": "VPNMosaic Dev",
+  "identifier": "local.vpnrelay.desktop.dev",
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "VPNMosaic Dev",
+      "width": 1120,
+      "height": 760,
+      "minWidth": 740,
+      "minHeight": 580,
+      "visible": false
+    }]
+  }
+}
