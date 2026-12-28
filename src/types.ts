@@ -17,7 +17,11 @@ export type PromptKind = "username" | "password" | "code" | "other";
 export type Prompt = { text: string; secret: boolean; kind: PromptKind };
 export type Session = {
   profile: ProfileId; state: State; detail: string; mode: TunnelMode | null; prompt: Prompt | null; notice: string | null;
+  /** After an unexpected drop: the attempt running now (seconds null) or the next one. */
+  reconnect: { attempt: number; limit: number; seconds: number | null } | null;
 };
+/** Connections started together, one after another. */
+export type Group = { name: string; members: ProfileId[] };
 export type Learned = {
   networks: { cidr: string; hits: number; hosts: string[] }[];
   suffixes: { suffix: string; names: string[] }[];
@@ -25,7 +29,10 @@ export type Learned = {
 export type DnsPlan = { suffixes: string[]; servers: string[]; address: string | null; blocked: string | null };
 export type Authentication = "password" | "saml";
 export type VpnKind = "fortinet" | "openvpn";
-export type OpenVpnSource = { path: string; hash: string; transport: "udp" | "tcp"; password: boolean };
+export type OpenVpnSource = {
+  path: string; hash: string; transport: "udp" | "tcp"; password: boolean;
+  remotes?: { host: string; port: number; transport: "udp" | "tcp" }[]; random?: boolean; encryptedKey?: boolean;
+};
 export const vpnKinds: { id: VpnKind; name: string; short: string }[] = [
   { id: "fortinet", name: "Fortinet SSL VPN", short: "Forti" },
   { id: "openvpn", name: "OpenVPN", short: "OpenVPN" },
@@ -44,6 +51,7 @@ export type Connection = {
   autoDetect: boolean;
   keepAlive?: boolean;
   rememberPassword?: boolean;
+  autoReconnect?: boolean;
   backend?: Backend;
 };
 export type DnsSettings = { suffixes: string[]; servers: string[] };
@@ -59,7 +67,7 @@ export type Mapping = {
 };
 export type RouteRow = { cidr: string; source: string; owner: ProfileId | null };
 export type Snapshot = {
-  profiles: Profile[]; mappings: Mapping[]; routes: RouteRow[]; canAdd: boolean; inventoryError: string | null; leftovers: string[];
+  profiles: Profile[]; mappings: Mapping[]; routes: RouteRow[]; canAdd: boolean; groups: Group[]; inventoryError: string | null; leftovers: string[];
 };
 export type CertificateReview = {
   certificate: { fingerprint: string; subject: string; issuer: string; expires: string; nameMatches: boolean; chainTrusted: boolean };

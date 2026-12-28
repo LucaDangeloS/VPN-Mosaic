@@ -23,7 +23,6 @@ const OPENVPN: &str = include_str!("../helpers/openvpn.py");
 const DNS: &str = include_str!("../helpers/dns.py");
 const CHAIN: &str = include_str!("../helpers/chain.py");
 const LEARN: &str = include_str!("../helpers/learn.py");
-const SAML_WINDOWS: &str = include_str!("../helpers/saml.ps1");
 const SAML_WSL: &str = include_str!("../helpers/saml-callback.py");
 const CERTIFICATE: &str = include_str!("../helpers/certificate.ps1");
 const CLEANUP: &str = include_str!("../helpers/cleanup.sh");
@@ -38,6 +37,35 @@ struct Settings {
     leases: Vec<Lease>,
     connections: Vec<Connection>,
     preferences: Preferences,
+    groups: Vec<Group>,
+}
+
+/// Connections started together from the Groups page, one after another.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct Group {
+    name: String,
+    members: Vec<Profile>,
+}
+
+/// Names are trimmed and distinct; members are saved connections, each listed once.
+fn checked_groups(groups: Vec<Group>, connections: &[Connection]) -> Result<Vec<Group>> {
+    let mut checked: Vec<Group> = Vec::new();
+    for group in groups {
+        let name = group.name.trim().to_owned();
+        if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control)
+            || checked.iter().any(|known| known.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err("Give each group its own name of up to 60 characters.".into());
+        }
+        let mut members: Vec<Profile> = Vec::new();
+        for member in group.members {
+            if !members.contains(&member) && connections.iter().any(|connection| connection.id == member) {
+                members.push(member);
+            }
+        }
+        checked.push(Group { name, members });
+    }
+    Ok(checked)
 }
 
 /// App-wide options (the Settings dialog).
@@ -133,6 +161,9 @@ struct ConnectionForm {
     /// and save a typed password once that attempt connects. One-time codes are never saved.
     #[serde(default, rename = "rememberPassword")]
     remember_password: bool,
+    /// Connect again after an unexpected drop (see Reconnect).
+    #[serde(default, rename = "autoReconnect")]
+    auto_reconnect: bool,
 }
 
 impl ConnectionForm {
@@ -536,6 +567,69 @@ struct Session {
     /// Something to tell the user that is not the VPN's own status, such as a password that
     /// could not be saved. Kept until the next connection attempt.
     notice: Option<String>,
+    /// Waiting to connect again, or doing so, after an unexpected drop.
+    reconnect: Option<ReconnectView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconnectView {
+    /// The attempt running now, or the next one.
+    attempt: u32,
+    limit: usize,
+    /// Until it starts; None while it runs.
+    seconds: Option<u64>,
+}
+
+/// Seconds before each reconnection attempt.
+const RECONNECT_DELAYS: [u64; 6] = [5, 15, 30, 60, 120, 300];
+/// Checks that may find the gateway unreachable (a minute apart) before giving up. They start
+/// nothing, so they do not count as attempts: a laptop may resume long before its network does.
+const RECONNECT_CHECKS: u32 = 60;
+
+/// Reconnection of one connection that dropped without the user asking. An attempt that needs the
+/// user (a code, a password, browser sign-in, Windows approval) is made once: if nobody completes
+/// it, reconnection pauses instead of asking again and again. A changed gateway certificate and a
+/// refused saved password pause it too.
+struct Reconnect {
+    /// Attempts started.
+    attempts: u32,
+    checks: u32,
+    due: Instant,
+    running: bool,
+    /// The attempt got as far as starting a session, whose end decides what comes next.
+    started: bool,
+    needs_user: bool,
+    /// The tunnel mode to restore.
+    mode: String,
+}
+
+impl Reconnect {
+    fn new(mode: String, now: Instant) -> Self {
+        Self { attempts: 0, checks: 0, due: now + Duration::from_secs(RECONNECT_DELAYS[0]), running: false, started: false, needs_user: false, mode }
+    }
+
+    /// The gateway could not be reached or checked. False: give up.
+    fn unreachable(&mut self, now: Instant) -> bool {
+        self.checks += 1;
+        (self.running, self.started) = (false, false);
+        self.due = now + Duration::from_secs(RECONNECT_DELAYS[(self.checks as usize).min(3)]);
+        self.checks < RECONNECT_CHECKS
+    }
+
+    /// A started attempt failed: when to try again, or why not to.
+    fn failed(&mut self, password_refused: bool, now: Instant) -> std::result::Result<(), &'static str> {
+        (self.running, self.started) = (false, false);
+        if password_refused {
+            return Err("The saved password did not work. Reconnection is paused.");
+        }
+        if self.needs_user {
+            return Err("Reconnecting needs you to sign in. Reconnection is paused.");
+        }
+        let delay = RECONNECT_DELAYS.get(self.attempts as usize).ok_or("Could not reconnect. Reconnection is paused.")?;
+        self.due = now + Duration::from_secs(*delay);
+        Ok(())
+    }
 }
 
 const MODES: [&str; 3] = ["split", "full", "learn"];
@@ -631,6 +725,7 @@ struct Snapshot {
     mappings: Vec<MappingView>,
     routes: Vec<RouteView>,
     can_add: bool,
+    groups: Vec<Group>,
     inventory_error: Option<String>,
     /// Windows objects left by crashed sessions (DNS rules, routes), for the user to remove.
     leftovers: Vec<String>,
@@ -802,6 +897,7 @@ struct Controller {
     traffic: Mutex<HashMap<Profile, Traffic>>,
     /// Route via / Keep direct for running sessions: (always, never) CIDRs per connection.
     session_rules: Mutex<HashMap<Profile, (Vec<String>, Vec<String>)>>,
+    reconnects: Mutex<HashMap<Profile, Reconnect>>,
     recent: Mutex<Vec<Recent>>,
     hidden_recent: Mutex<HashSet<String>>,
     app: OnceLock<tauri::AppHandle>,
@@ -905,7 +1001,7 @@ impl Controller {
         Controller {
             root, transaction: Mutex::new(()), pending: Mutex::new(None), consoles: Mutex::new(HashMap::new()),
             last_routes: Mutex::new(Vec::new()), wsl_state: Mutex::new(None), autofill: Mutex::default(),
-            notices: Mutex::default(), traffic: Mutex::default(), session_rules: Mutex::default(), recent: Mutex::default(),
+            notices: Mutex::default(), traffic: Mutex::default(), session_rules: Mutex::default(), reconnects: Mutex::default(), recent: Mutex::default(),
             hidden_recent: Mutex::default(), app: OnceLock::new(),
         }
     }
@@ -982,6 +1078,11 @@ impl Controller {
                 .and_then(|consoles| consoles.get(&profile).and_then(|console| console.prompt.clone()));
         }
         session.notice = self.notices.lock().ok().and_then(|notices| notices.get(&profile).cloned());
+        session.reconnect = self.reconnects.lock().ok().and_then(|waiting| waiting.get(&profile).map(|entry| ReconnectView {
+            attempt: if entry.running { entry.attempts.max(1) } else { entry.attempts + 1 },
+            limit: RECONNECT_DELAYS.len(),
+            seconds: (!entry.running).then(|| entry.due.saturating_duration_since(Instant::now()).as_secs()),
+        }));
         session
     }
 
@@ -1002,6 +1103,72 @@ impl Controller {
             mode,
             prompt: None,
             notice: None,
+            reconnect: None,
+        }
+    }
+
+    /// Ends the session, or stops waiting to reconnect it.
+    fn stop(&self, profile: Profile) -> Result<()> {
+        self.cancel_reconnect(profile);
+        if ACTIVE.contains(&self.session(profile).state.as_str()) {
+            fs::write(self.location(profile).join("stop"), "").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn cancel_reconnect(&self, profile: Profile) -> bool {
+        self.reconnects.lock().is_ok_and(|mut waiting| waiting.remove(&profile).is_some())
+    }
+
+    fn pause_reconnect(&self, profile: Profile, reason: &str) {
+        if self.cancel_reconnect(profile) {
+            self.notice(profile, Some(reason));
+        }
+    }
+
+    /// One due reconnection, off the watcher's thread: checks the gateway, then connects with the
+    /// plan of the moment. The watcher follows the session from there.
+    fn reconnect(&self, profile: Profile) {
+        let Some(form) = self.settings().ok()
+            .and_then(|settings| settings.connections.into_iter().find(|item| item.id == profile)).map(|item| item.form)
+        else {
+            self.cancel_reconnect(profile);
+            return;
+        };
+        use std::net::ToSocketAddrs;
+        let mut hosts = vec![(form.host.clone(), form.port)];
+        hosts.extend(form.ovpn.iter().flat_map(|source| &source.remotes).map(|remote| (remote.host.clone(), remote.port)));
+        let outcome = if hosts.iter().any(|host| host.to_socket_addrs().is_ok()) {
+            self.connect(profile, None, None)
+        } else {
+            Err(format!("Could not resolve {}.", form.host))
+        };
+        let now = Instant::now();
+        match outcome {
+            Ok(None) => {
+                let known = self.reconnects.lock().is_ok_and(|mut waiting| waiting.get_mut(&profile).map(|entry| {
+                    entry.attempts += 1;
+                    entry.started = true;
+                    entry.needs_user = form.authentication == Authentication::Saml;
+                }).is_some());
+                if !known {
+                    // Cancelled while it was starting.
+                    let _ = fs::write(self.location(profile).join("stop"), "");
+                }
+            }
+            Ok(Some(_)) => {
+                // Never trusted unattended: the user reviews it on the next Connect.
+                if let Ok(mut pending) = self.pending.lock() {
+                    *pending = None;
+                }
+                self.pause_reconnect(profile, "The gateway certificate changed. Connect to review it. Reconnection is paused.");
+            }
+            Err(error) => {
+                let again = self.reconnects.lock().is_ok_and(|mut waiting| waiting.get_mut(&profile).is_some_and(|entry| entry.unreachable(now)));
+                if !again {
+                    self.pause_reconnect(profile, &format!("{error} Reconnection is paused."));
+                }
+            }
         }
     }
 
@@ -1239,7 +1406,7 @@ impl Controller {
                 && !(route.cidr.prefix() == 32 && route.cidr.network().octets()[3] == 255)
         }).map(|route| RouteView { cidr: route.cidr.to_string(), source: route.source.clone(), owner: route.owner }).collect();
         let can_add = settings.connections.len() < usize::from(Profile::MAX);
-        Ok(Snapshot { profiles, mappings, routes, can_add, inventory_error, leftovers: self.leftovers() })
+        Ok(Snapshot { profiles, mappings, routes, can_add, groups: settings.groups, inventory_error, leftovers: self.leftovers() })
     }
 
     fn inspect_certificate(&self, form: &ConnectionForm) -> Result<Certificate> {
@@ -1252,7 +1419,8 @@ impl Controller {
         )
     }
 
-    fn connect(&self, profile: Profile, preview: Vec<Mapping>, approval: Option<String>) -> Result<Option<Review>> {
+    /// `preview` is the plan the user saw; None (reconnecting) takes the current one.
+    fn connect(&self, profile: Profile, preview: Option<Vec<Mapping>>, approval: Option<String>) -> Result<Option<Review>> {
         let _lock = self.transaction.lock().map_err(|e| e.to_string())?;
         if !self.other_sessions().is_empty() {
             return Err("Disconnect sessions in the other VPNMosaic app before starting a live session here.".into());
@@ -1290,7 +1458,7 @@ impl Controller {
         let wanted = settings.wanted(&routes);
         let plan = planner::plan(&routes, &wanted, &mut settings.leases).into_iter()
             .filter(|row| row.profile == profile).collect::<Vec<_>>();
-        if plan != preview {
+        if preview.is_some_and(|preview| preview != plan) {
             return Err("The route inventory changed. Refresh and review the new plan before connecting.".into());
         }
         if plan.iter().any(|row| row.blocked.is_some()) {
@@ -1362,7 +1530,7 @@ impl Controller {
             }
         }
         for file in ["stop", "linux-stop", "linux-ready.txt", "linux-ending", "linux-ended", "dns-ready",
-            "saml-ready", "saml-start", "saml-browser", "saml-browser-failed", "detected.json", "plan-ready", "plan-failed",
+            "saml-ready", "saml-start", "app-failed", "browser-url", "detected.json", "plan-ready", "plan-failed",
             "tunnel-mode.txt", "windows-mode.txt", "linux-mode.txt", "gateway-ip.txt", "learned-routes.json", "learned-dns.json", "learner-ready",
             "windows-started", "wsl-pid.txt", "session.log", "plan-update", "plan-sent.txt", "keep-alive.txt", "linux-plan.txt", "windows-plan.txt",
             "linux-routes.txt", "unrouted.txt", "chain-address.txt", "chain-names.txt", "chain.log", "traffic.txt", "native-start"] {
@@ -1372,7 +1540,6 @@ impl Controller {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        let browser_login = connection.form.authentication == Authentication::Saml;
         let request = Request { profile, pin, connection: Some(connection.form), mappings: plan, dns };
         write_json(&folder.join("request.json"), &request)?;
         if native {
@@ -1383,22 +1550,19 @@ impl Controller {
         let rows = request.mappings.iter().map(|row| format!("{}\t{}\n", row.original, row.access_cidr())).collect::<String>();
         self.write_dns_chain(&self.settings()?)?;
         for (file, value) in [("launch.ps1", LAUNCH), ("session.ps1", WINDOWS), ("session.sh", LINUX), ("dns.py", DNS), ("chain.py", CHAIN),
-            ("saml.ps1", SAML_WINDOWS), ("saml-callback.py", SAML_WSL), ("learn.py", LEARN), ("routes.tsv", &rows),
+            ("saml-callback.py", SAML_WSL), ("learn.py", LEARN), ("routes.tsv", &rows),
             ("cleanup.ps1", CLEANUP_WINDOWS), ("openvpn.py", OPENVPN)] {
             fs::write(folder.join(file), value).map_err(|e| e.to_string())?;
         }
-        let _ = browser_login;
         // The helper service starts the elevated half without a prompt when it is installed;
         // otherwise (or for standard users) launch.ps1 asks Windows for approval.
         let helper = helper_start_wsl(&folder);
         let starting = if helper { "starting\nStarting the session." } else { "starting\nWaiting for Windows approval." };
         fs::write(folder.join("status.txt"), starting).map_err(|e| e.to_string())?;
-        let mut launch = quiet("powershell.exe");
-        launch.args(["-NoProfile", "-File"]).arg(folder.join("launch.ps1"));
         if helper {
-            launch.arg("-Started");
+            return Ok(None);
         }
-        if let Err(error) = launch.spawn() {
+        if let Err(error) = quiet("powershell.exe").args(["-NoProfile", "-File"]).arg(folder.join("launch.ps1")).spawn() {
             let _ = fs::write(folder.join("status.txt"), format!("failed\n{error}"));
             return Err(format!("Could not start the VPN session: {error}"));
         }
@@ -1638,6 +1802,10 @@ impl Controller {
         let form = read_json::<Request>(&folder.join("request.json"))?.and_then(|r| r.connection)
             .ok_or("The session request is missing.")?;
         let ovpn = form.openvpn_source()?.map(|s| s.load(&form.host, form.port)).transpose()?;
+        // The browser returns to this (unelevated) app. Taken before the tunnel, which waits for it.
+        #[cfg(windows)]
+        let callback = (form.authentication == Authentication::Saml)
+            .then(|| crate::native::gateway::Callback::listen(form.saml_port)).transpose()?;
         let mut child = quiet("wsl.exe").args(["--user", "root", "--cd"]).arg(&folder)
             .args(["--exec", "bash", "./session.sh", &profile.id()])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -1653,11 +1821,21 @@ impl Controller {
         // The account of this attempt, from the request it started with.
         let account = self.attempt_account(profile, &folder);
         fs::write(folder.join("wsl-pid.txt"), child.id().to_string()).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if let Some(callback) = callback {
+            let controller = Arc::clone(self);
+            std::thread::spawn(move || {
+                if let Err(reason) = controller.browser_sign_in(profile, &form, callback) {
+                    // session.ps1 ends the session with this reason.
+                    let _ = fs::write(controller.location(profile).join("app-failed"), reason);
+                }
+            });
+        }
         let controller = Arc::clone(self);
         std::thread::spawn(move || {
             // A large profile can fill the pipe while WSL sets up the namespace.
             if let Some((client, _)) = ovpn {
-                let payload = serde_json::json!({"config":client.config, "password":client.password});
+                let payload = serde_json::json!({"config":client.config});
                 if writeln!(stdin, "{payload}").is_err() {
                     let _ = child.kill();
                 }
@@ -1678,6 +1856,59 @@ impl Controller {
                 }
             }
         });
+        Ok(())
+    }
+
+    /// Updates what a starting session is doing; the helpers own the status once it is over.
+    fn progress(&self, profile: Profile, detail: &str) {
+        if Self::session_at(&self.location(profile), profile).state == "starting" {
+            let _ = fs::write(self.location(profile).join("status.txt"), format!("starting\n{detail}"));
+        }
+    }
+
+    /// Browser sign-in of a WSL session: opens the gateway's page and hands the id the browser
+    /// brings back to OpenFortiVPN, inside the session's namespace.
+    #[cfg(windows)]
+    fn browser_sign_in(&self, profile: Profile, form: &ConnectionForm, callback: crate::native::gateway::Callback) -> Result<()> {
+        use crate::native::gateway;
+        let folder = self.location(profile);
+        let gone = || folder.join("stop").exists() || folder.join("linux-ending").exists();
+        while !folder.join("saml-ready").exists() {
+            if gone() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.progress(profile, "Complete VPN sign-in in your browser.");
+        open_browser(&gateway::saml_url(&form.host, form.port))?;
+        let (id, mut browser) = match callback.wait(&gone) {
+            Err(_) if gone() => return Ok(()),
+            result => result?,
+        };
+        fs::write(folder.join("saml-start"), "").map_err(|e| e.to_string())?;
+        let delivered = || -> std::io::Result<bool> {
+            let mut child = quiet("wsl.exe").args(["--user", "root", "--cd"]).arg(&folder)
+                .args(["--exec", "ip", "netns", "exec", &format!("vpnrelay-{}", profile.id()), "python3", "./saml-callback.py",
+                    &form.saml_port.to_string()])
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            if let Some(mut input) = child.stdin.take() {
+                writeln!(input, "{id}")?;
+            }
+            for _ in 0..150 {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status.success());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            child.kill()?;
+            Ok(false)
+        };
+        if !delivered().unwrap_or(false) {
+            gateway::respond(&mut browser, "502 Bad Gateway", "VPNMosaic could not deliver sign-in to the tunnel. Reconnect in the app.");
+            return Err("Could not deliver browser sign-in to OpenFortiVPN. Check the session log in VPNMosaic.".into());
+        }
+        gateway::respond(&mut browser, "200 OK", "Sign-in returned to VPNMosaic. Check the app for tunnel status. You can close this tab.");
+        self.progress(profile, "Waiting for the VPN tunnel.");
         Ok(())
     }
 
@@ -1910,6 +2141,8 @@ impl Controller {
         let mut fingerprint = 0u64;
         let mut stamps: HashMap<Profile, Vec<Option<SystemTime>>> = HashMap::new();
         let mut states: HashMap<Profile, String> = HashMap::new();
+        // The tunnel mode of sessions that are (or, until they end, were) connected.
+        let mut online: HashMap<Profile, String> = HashMap::new();
         let mut last_traffic = Instant::now();
         let mut last_recent = Instant::now();
         let mut tray_key = String::new();
@@ -1937,15 +2170,47 @@ impl Controller {
                 last_housekeeping = Some(Instant::now());
             }
             states.retain(|profile, _| profiles.contains(profile));
+            online.retain(|profile, _| profiles.contains(profile));
             stamps.retain(|profile, _| profiles.contains(profile));
             let mut connected = Vec::new();
             for profile in profiles {
                 let folder = self.location(profile);
-                let state = self.session(profile).state;
+                let session = self.session(profile);
+                let state = session.state;
                 let previous = states.insert(profile, state.clone()).unwrap_or_default();
                 let came_up = state == "connected" && previous == "starting";
-                if previous == "starting" && matches!(state.as_str(), "failed" | "idle") {
+                let ended = matches!(state.as_str(), "failed" | "idle");
+                if state == "starting" && (session.prompt.is_some() || session.detail == "Waiting for Windows approval.") {
+                    if let Some(entry) = self.reconnects.lock().ok().as_mut().and_then(|waiting| waiting.get_mut(&profile)) {
+                        entry.needs_user = true;
+                    }
+                }
+                if previous == "starting" && ended {
                     self.forget_autofill_attempt(profile, true);
+                }
+                // Read again: the attempt may have started after the state above was read.
+                let over = ended && self.reconnects.lock().is_ok_and(|waiting| waiting.get(&profile).is_some_and(|entry| entry.started))
+                    && !ACTIVE.contains(&self.session(profile).state.as_str());
+                if over {
+                    let refused = self.autofill.lock().is_ok_and(|autofill| autofill.1.contains(&profile));
+                    let paused = self.reconnects.lock().ok()
+                        .and_then(|mut waiting| waiting.get_mut(&profile)?.failed(refused, Instant::now()).err());
+                    if let Some(reason) = paused {
+                        self.pause_reconnect(profile, reason);
+                    }
+                }
+                if state == "connected" {
+                    if let Some(mode) = session.mode {
+                        online.insert(profile, mode);
+                    }
+                } else if let Some(mode) = online.remove(&profile).filter(|_| ended) {
+                    let wanted = self.settings().is_ok_and(|settings| settings.connections.iter()
+                        .any(|item| item.id == profile && item.form.auto_reconnect));
+                    if state == "failed" && wanted && !folder.join("stop").exists() {
+                        if let Ok(mut waiting) = self.reconnects.lock() {
+                            waiting.insert(profile, Reconnect::new(mode, Instant::now()));
+                        }
+                    }
                 }
                 if previous == "connected" && state != "connected" {
                     // Route via choices last for one session.
@@ -1955,7 +2220,9 @@ impl Controller {
                 }
                 if came_up {
                     self.commit_password(profile);
-                    let mode = self.settings().map(|settings| settings.preferences.default_mode).unwrap_or_default();
+                    let restored = self.reconnects.lock().ok().and_then(|mut waiting| waiting.remove(&profile)).map(|entry| entry.mode);
+                    let mode = restored.unwrap_or_else(||
+                        self.settings().map(|settings| settings.preferences.default_mode).unwrap_or_default());
                     if mode != "split" && MODES.contains(&mode.as_str()) {
                         if let Err(error) = self.set_mode(profile, &mode) {
                             eprintln!("VPNMosaic could not apply the default {mode} mode: {error}");
@@ -1971,6 +2238,14 @@ impl Controller {
                 if fs::remove_file(folder.join("native-start")).is_ok() {
                     let controller = Arc::clone(&self);
                     std::thread::spawn(move || controller.run_native(profile));
+                }
+                // A sign-in page an OpenVPN server asked for (openvpn.py).
+                if let Ok(url) = fs::read_to_string(folder.join("browser-url")) {
+                    let _ = fs::remove_file(folder.join("browser-url"));
+                    if crate::openvpn::sign_in_url(&url) {
+                        self.progress(profile, "Complete VPN sign-in in your browser.");
+                        let _ = open_browser(&url);
+                    }
                 }
                 if folder.join("windows-started").exists() && !folder.join("wsl-pid.txt").exists() {
                     if let Err(error) = self.start_tunnel(profile) {
@@ -1989,6 +2264,17 @@ impl Controller {
             if last_traffic.elapsed() >= Duration::from_secs(1) {
                 last_traffic = Instant::now();
                 let now = Instant::now();
+                // One at a time, like any other connection.
+                let due = self.reconnects.lock().ok().filter(|waiting| !waiting.values().any(|entry| entry.running))
+                    .and_then(|mut waiting| {
+                        let (profile, entry) = waiting.iter_mut().find(|(_, entry)| entry.due <= now)?;
+                        entry.running = true;
+                        Some(*profile)
+                    });
+                if let Some(profile) = due {
+                    let controller = Arc::clone(&self);
+                    std::thread::spawn(move || controller.reconnect(profile));
+                }
                 if let Some(key) = self.tray_key().filter(|key| *key != tray_key) {
                     tray_key = key;
                     if let Some(app) = self.app.get() {
@@ -2463,6 +2749,9 @@ impl Controller {
             let session = self.session(connection.id);
             key.push_str(&format!("|{}:{}:{}:{}:{}", connection.id, connection.form.name, session.state,
                 session.mode.unwrap_or_default(), session.prompt.is_some()));
+            if session.reconnect.is_some() {
+                key.push('r');
+            }
         }
         Some(key)
     }
@@ -2483,6 +2772,10 @@ impl Controller {
                 (format!("tray-open:{}", connection.id), format!("{} {name}…", text("Answer", "Responder a")))
             } else {
                 match session.state.as_str() {
+                    state if session.reconnect.is_some() && !ACTIVE.contains(&state) => {
+                        counts[1] += 1;
+                        (format!("tray-disconnect:{}", connection.id), format!("{} {name}", text("Stop reconnecting", "Dejar de reconectar")))
+                    }
                     "connected" | "starting" | "stopping" => {
                         counts[if session.state == "connected" { 0 } else { 1 }] += 1;
                         (format!("tray-disconnect:{}", connection.id), format!("{} {name}", text("Disconnect", "Desconectar")))
@@ -2530,8 +2823,11 @@ impl Controller {
     }
 
     fn disconnect_all(&self) {
+        if let Ok(mut waiting) = self.reconnects.lock() {
+            waiting.clear();
+        }
         for profile in self.active_profiles() {
-            let _ = fs::write(self.location(profile).join("stop"), "");
+            let _ = self.stop(profile);
         }
     }
 }
@@ -2551,6 +2847,27 @@ fn native_available() -> bool {
 fn native_folder(folder: &Path) -> bool {
     read_json::<Request>(&folder.join("request.json")).ok().flatten()
         .and_then(|request| request.connection).is_some_and(|form| form.backend == Backend::Native)
+}
+
+/// Opens an https page in the user's default browser, from this unelevated app.
+#[cfg(windows)]
+fn open_browser(url: &str) -> Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, target) = (wide("open"), wide(if url.starts_with("https://") { url } else { "" }));
+    // SAFETY: valid strings; values above 32 mean success.
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+    };
+    if !url.starts_with("https://") || result as usize <= 32 {
+        return Err("Could not open the Windows default browser. Check the default HTTPS app and reconnect.".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_browser(_url: &str) -> Result<()> {
+    Err("Browser sign-in needs Windows.".into())
 }
 
 /// Asks the helper service to start the elevated WSL helper for this session folder. False when
@@ -2740,7 +3057,7 @@ impl Controller {
                 }
             });
         }
-        let expected_browser = format!("https://{}:{}/remote/saml/start?redirect=1", form.host, form.port);
+        let expected_browser = crate::native::gateway::saml_url(&form.host, form.port);
         let mut reader = connection;
         let mut pending = Vec::new();
         let mut finished = false;
@@ -2767,8 +3084,10 @@ impl Controller {
                 status(&state, &text("detail").unwrap_or_default().replace(['\r', '\n'], " "));
             } else if let Some(url) = text("browser") {
                 // Opened by the (unelevated) app, so the person's normal browser profile signs in.
-                if url == expected_browser {
-                    let _ = quiet("explorer.exe").arg(&url).spawn();
+                if if ovpn.is_some() { crate::openvpn::sign_in_url(&url) } else { url == expected_browser } {
+                    if let Err(error) = open_browser(&url) {
+                        append(&error);
+                    }
                 }
             } else if let Some(detected) = event.get("detected") {
                 let _ = write_json(&folder.join("detected.json"), detected);
@@ -3073,7 +3392,20 @@ fn sessions(state: AppState<'_>) -> Vec<Session> {
 
 #[tauri::command]
 async fn connect(state: AppState<'_>, profile: Profile, preview: Vec<Mapping>, approval: Option<String>) -> Result<Option<Review>> {
-    blocking(state, move |controller| controller.connect(profile, preview, approval)).await
+    blocking(state, move |controller| {
+        controller.cancel_reconnect(profile);
+        controller.connect(profile, Some(preview), approval)
+    }).await
+}
+
+#[tauri::command]
+async fn save_groups(state: AppState<'_>, groups: Vec<Group>) -> Result<()> {
+    blocking(state, move |controller| {
+        let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+        let mut settings = controller.settings()?;
+        settings.groups = checked_groups(groups, &settings.connections)?;
+        controller.save(&settings)
+    }).await
 }
 
 #[tauri::command]
@@ -3375,10 +3707,11 @@ async fn clean_leftovers(state: AppState<'_>) -> Result<()> {
 
 #[tauri::command]
 fn disconnect(state: AppState<'_>, profile: Profile) -> Result<()> {
-    if !matches!(state.session(profile).state.as_str(), "starting" | "connected" | "stopping") {
+    let session = state.session(profile);
+    if session.reconnect.is_none() && !ACTIVE.contains(&session.state.as_str()) {
         return Err("This profile has no managed session to disconnect.".into());
     }
-    fs::write(state.location(profile).join("stop"), "").map_err(|e| e.to_string())
+    state.stop(profile)
 }
 
 #[tauri::command]
@@ -3428,6 +3761,12 @@ async fn save_connection(state: AppState<'_>, profile: Option<Profile>, mut conn
     }
     connection.excluded = excluded.iter().map(ToString::to_string).collect();
     blocking(state, move |controller| {
+        if let Some(id) = profile {
+            // The settings it was reconnecting with are changing.
+            if !ACTIVE.contains(&controller.session(id).state.as_str()) {
+                controller.cancel_reconnect(id);
+            }
+        }
         let live = {
             let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
             let mut settings = controller.settings()?;
@@ -3510,6 +3849,7 @@ fn only_live_fields_differ(saved: &ConnectionForm, wanted: &ConnectionForm) -> b
         form.excluded.clear();
         form.keep_alive = false;
         form.remember_password = false;
+        form.auto_reconnect = false;
         serde_json::to_value(form).unwrap_or_default()
     };
     fixed(saved) == fixed(wanted)
@@ -3528,6 +3868,10 @@ async fn delete_connection(state: AppState<'_>, profile: Profile) -> Result<()> 
         settings.connections.retain(|connection| connection.id != profile);
         settings.leases.retain(|lease| lease.profile != profile);
         settings.preferences.dns_order.retain(|level| level.profile != profile);
+        for group in &mut settings.groups {
+            group.members.retain(|member| *member != profile);
+        }
+        controller.cancel_reconnect(profile);
         controller.save(&settings)?;
         if let Some(target) = saved_password {
             credential_delete(&target)?;
@@ -3627,7 +3971,7 @@ fn tray_menu_event(app: &tauri::AppHandle, id: &str) {
             let _ = app.emit_to("main", "confirm-quit", active);
         }
     } else if let Some(slot) = profile("tray-disconnect:") {
-        let _ = fs::write(controller.location(slot).join("stop"), "");
+        let _ = controller.stop(slot);
     } else if let Some(slot) = profile("tray-connect:") {
         show_main(app);
         let _ = app.emit_to("main", "open-profile", serde_json::json!({ "profile": slot, "connect": true }));
@@ -3730,7 +4074,7 @@ pub fn run() {
             save_preferences, about, open_settings, close_settings, installer_language, open_portal, save_dns_order, traffic,
             recent_destinations, hide_destination, inspect_destination, bookmark_address, bookmark_paths,
             route_via, forget_password, overview, show_profile, quit,
-            disconnect_all, hide_dashboard, backends, import_openvpn])
+            disconnect_all, hide_dashboard, backends, import_openvpn, save_groups])
         .run(context)
         .expect("VPNMosaic desktop could not start");
 }
@@ -3815,7 +4159,7 @@ mod tests {
             auto_detect: true,
             excluded: Vec::new(),
             keep_alive: false,
-            remember_password: false,
+            remember_password: false, auto_reconnect: false,
         };
         let mut review = PendingCertificate {
             profile: vpn(1),
@@ -3872,7 +4216,7 @@ mod tests {
                 name: "VPN".into(), host: "vpn.example.test".into(), port: 443, username: String::new(),
                 networks: networks.iter().map(|n| n.to_string()).collect(),
                 authentication: Authentication::Password, saml_port: 8020, auto_detect, excluded: Vec::new(), keep_alive: false,
-                remember_password: false,
+                remember_password: false, auto_reconnect: false,
             },
             dns: DnsSettings::default(),
             trusted_fingerprint: None,
@@ -3918,7 +4262,7 @@ mod tests {
 
         let mut other = connection(vpn(2), &[], detected.clone(), true);
         other.dns = DnsSettings { suffixes: vec!["shared.example".into()], servers: vec!["10.1.1.1".parse().unwrap()] };
-        let settings = Settings { leases: Vec::new(), preferences: Preferences::default(), connections: vec![connection(vpn(1), &[], detected, true), other] };
+        let settings = Settings { leases: Vec::new(), preferences: Preferences::default(), groups: Vec::new(), connections: vec![connection(vpn(1), &[], detected, true), other] };
         assert_eq!(settings.dns(vpn(1)).suffixes, ["corp.example"]);
 
         let no_servers = Detected { suffixes: vec!["corp.example".into()], ..Detected::default() };
@@ -3933,7 +4277,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let controller = Controller::new(root.path().into());
         let saved = connection(vpn(2), &[], Detected::default(), true);
-        controller.save(&Settings { leases: Vec::new(), connections: vec![saved.clone()], preferences: Preferences::default() }).unwrap();
+        controller.save(&Settings { leases: Vec::new(), connections: vec![saved.clone()], preferences: Preferences::default(), groups: Vec::new() }).unwrap();
         let folder = controller.location(vpn(2));
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("status.txt"), "starting\n").unwrap();
@@ -3976,6 +4320,7 @@ mod tests {
             leases: vec![Lease { profile: vpn(1), original: "192.168.56.0/24".into(), alias: "10.250.0.0/24".into() }],
             connections: vec![primary.clone(), secondary],
             preferences: Preferences::default(),
+            groups: Vec::new(),
         };
         let routes = |id| settings.wanted(&[]).into_iter().filter(|(owner, _)| *owner == id)
             .map(|(_, cidr)| cidr.to_string()).collect::<Vec<_>>();
@@ -4020,6 +4365,57 @@ mod tests {
         assert_eq!(kind("Confirm password:"), PromptKind::Other);
         assert_eq!(kind("Enter PIN:"), PromptKind::Other);
         assert!(prompt_of("Enter PIN:").unwrap().secret);
+    }
+
+    #[test]
+    fn reconnection_backs_off_and_pauses_when_the_user_is_needed() {
+        let now = Instant::now();
+        let mut entry = Reconnect::new("full".into(), now);
+        assert_eq!(entry.due - now, Duration::from_secs(5));
+        for delay in [15, 30, 60, 120, 300] {
+            entry.attempts += 1;
+            assert_eq!(entry.failed(false, now), Ok(()));
+            assert_eq!(entry.due - now, Duration::from_secs(delay));
+        }
+        entry.attempts += 1;
+        assert!(entry.failed(false, now).is_err());
+        // One attempt that needs a code, a browser or Windows approval; never a second dialog.
+        let mut entry = Reconnect { attempts: 1, needs_user: true, ..Reconnect::new(String::new(), now) };
+        assert!(entry.failed(false, now).unwrap_err().contains("needs you"));
+        let mut entry = Reconnect { attempts: 1, ..Reconnect::new(String::new(), now) };
+        assert!(entry.failed(true, now).unwrap_err().contains("saved password"));
+        // An unreachable gateway uses up checks, not attempts.
+        let mut entry = Reconnect::new(String::new(), now);
+        assert_eq!((1..RECONNECT_CHECKS).filter(|_| entry.unreachable(now)).count(), RECONNECT_CHECKS as usize - 1);
+        assert_eq!((entry.attempts, entry.due - now), (0, Duration::from_secs(60)));
+        assert!(!entry.unreachable(now));
+    }
+
+    #[test]
+    fn stopping_cancels_a_waiting_reconnection() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::new(dir.path().to_path_buf());
+        controller.reconnects.lock().unwrap().insert(vpn(1), Reconnect::new("split".into(), Instant::now()));
+        let view = controller.session(vpn(1)).reconnect.unwrap();
+        assert_eq!((view.attempt, view.limit), (1, 6));
+        controller.stop(vpn(1)).unwrap();
+        assert!(controller.session(vpn(1)).reconnect.is_none() && !controller.location(vpn(1)).join("stop").exists());
+        controller.pause_reconnect(vpn(1), "late");
+        assert!(controller.session(vpn(1)).notice.is_none());
+        // Its connection is gone: nothing to reconnect.
+        controller.reconnects.lock().unwrap().insert(vpn(2), Reconnect::new("split".into(), Instant::now()));
+        controller.reconnect(vpn(2));
+        assert!(controller.reconnects.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn groups_keep_distinct_names_and_saved_members() {
+        let saved = [connection(vpn(1), &[], Detected::default(), true), connection(vpn(3), &[], Detected::default(), true)];
+        let group = |name: &str, members: &[u16]| Group { name: name.into(), members: members.iter().map(|id| vpn(*id)).collect() };
+        assert_eq!(checked_groups(vec![group(" Work ", &[3, 2, 1, 3])], &saved).unwrap(), [group("Work", &[3, 1])]);
+        assert!(checked_groups(vec![group("Work", &[]), group("work", &[])], &saved).is_err());
+        assert!(checked_groups(vec![group(" ", &[1])], &saved).is_err());
+        assert!(serde_json::from_str::<Settings>("{}").unwrap().groups.is_empty());
     }
 
     #[test]
@@ -4150,7 +4546,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let controller = Controller::new(root.path().into());
         let saved = connection(vpn(2), &["10.9.0.0/16"], Detected::default(), true);
-        controller.save(&Settings { leases: Vec::new(), connections: vec![saved], preferences: Preferences::default() }).unwrap();
+        controller.save(&Settings { leases: Vec::new(), connections: vec![saved], preferences: Preferences::default(), groups: Vec::new() }).unwrap();
         controller.session_rules.lock().unwrap().insert(vpn(2), (vec!["10.42.0.18/32".into()], vec!["10.9.9.9/32".into()]));
         let settings = controller.settings().unwrap();
         let routes: Vec<String> = settings.wanted(&[]).into_iter().map(|(_, cidr)| cidr.to_string()).collect();
@@ -4167,7 +4563,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let controller = Controller::new(root.path().into());
         let saved = connection(vpn(1), &["10.9.0.0/16"], Detected::default(), true);
-        controller.save(&Settings { leases: vec![], connections: vec![saved], preferences: Preferences::default() }).unwrap();
+        controller.save(&Settings { leases: vec![], connections: vec![saved], preferences: Preferences::default(), groups: Vec::new() }).unwrap();
         let file = root.path().join("settings.json");
         let before = fs::read(&file).unwrap();
         let via = "10.42.0.18/32".to_string();

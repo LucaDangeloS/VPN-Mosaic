@@ -49,7 +49,6 @@
     "resources": {
       "helpers/session.ps1": "helpers/session.ps1",
       "helpers/cleanup.ps1": "helpers/cleanup.ps1",
-      "helpers/saml.ps1": "helpers/saml.ps1",
       "vendor/wintun/wintun.dll": "wintun.dll",
       "vendor/wintun/LICENSE.txt": "wintun-LICENSE.txt"
     }

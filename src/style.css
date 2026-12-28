@@ -527,3 +527,12 @@ html:has(.tray) body { background: var(--panel); overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .led, .branch > .stream { animation: none; }
 }
+
+/* Groups */
+.group .traffic-head h2 { flex: 1; }
+.group-members { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
+.group-members li { display: flex; align-items: center; gap: 9px; }
+.group-members .link { display: inline-flex; align-items: center; gap: 7px; }
+.group-picker { border: 0; margin: 14px 0; padding: 0; display: grid; gap: 8px; }
+.group-picker legend { padding: 0; margin-bottom: 8px; }
+.note.row { justify-content: space-between; }

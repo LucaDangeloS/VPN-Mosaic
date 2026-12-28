@@ -126,6 +126,7 @@ pub struct Flow {
     pub remote: Ipv4Addr,
     pub port: u16,
     pub pid: u32,
+    pub local_port: u16,
 }
 
 pub fn tcp_flows() -> Result<Vec<Flow>, String> {
@@ -156,6 +157,7 @@ pub fn tcp_flows() -> Result<Vec<Flow>, String> {
             rows.iter().filter(|row| row.dwState == MIB_TCP_STATE_ESTAB as u32).map(|row| Flow {
                 remote: Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()),
                 port: u16::from_be(row.dwRemotePort as u16),
+                local_port: u16::from_be(row.dwLocalPort as u16),
                 pid: row.dwOwningPid,
             }).collect()
         };

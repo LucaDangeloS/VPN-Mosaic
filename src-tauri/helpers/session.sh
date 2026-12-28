@@ -36,7 +36,16 @@ print(connection["host"], connection["port"], proof,
       connection.get("username", ""), connection.get("authentication", "password"),
       connection.get("samlPort", 8020), "1" if connection.get("autoDetect") is True else "0",
       "1" if connection.get("keepAlive") is True else "0", connection.get("kind", "fortinet"),
-      (connection.get("ovpn") or {}).get("transport", "tcp"), sep="\n")
+      sep="\n")
+# OpenVPN servers in the order to try them. Connections saved before 0.8 have only the first.
+source = connection.get("ovpn") or {}
+remotes = source.get("remotes") or [
+    {"host": connection["host"], "port": connection["port"], "transport": source.get("transport")}]
+if source.get("random"):
+    import random
+    random.shuffle(remotes)
+for remote in remotes[:16]:
+    print(remote["host"], int(remote["port"]), remote["transport"])
 ')
 mapfile -t connection <<< "$config"
 gateway=${connection[0]:-}
@@ -48,13 +57,17 @@ saml_port=${connection[5]:-}
 auto_detect=${connection[6]:-0}
 keep_alive=${connection[7]:-0}
 kind=${connection[8]:-fortinet}
-transport=tcp
+declare -a servers=()   # "host port transport" of each OpenVPN server
 case "$kind" in
     fortinet) tool=openfortivpn ;;
     openvpn)
         tool=openvpn
-        transport=${connection[9]:-}
-        [[ $authentication == password && $transport =~ ^(udp|tcp)$ ]] || exit 1
+        servers=("${connection[@]:9}")
+        [[ $authentication == password && ${#servers[@]} -gt 0 ]] || exit 1
+        for server in "${servers[@]}"; do
+            [[ $server =~ ^[A-Za-z0-9][A-Za-z0-9.-]*\ [0-9]{1,5}\ (udp|tcp)$ ]] ||
+                { echo "Invalid OpenVPN server." >&2; exit 1; }
+        done
         ;;
     *) echo "This VPN type is not supported yet." >&2; exit 1 ;;
 esac
@@ -78,7 +91,7 @@ flock -n 8 || { echo "This managed profile is already running." >&2; exit 1; }
 namespace_created=false
 link_created=false
 registered=false
-transport_nat=false
+declare -a transport_nat=()   # "ip port transport" of each gateway this namespace may reach
 vpn_pid=""
 dns_pid=""
 hosts_file=""
@@ -93,6 +106,10 @@ learn_pid=""
 
 in_namespace() {
     ip netns exec "$namespace" "$@"
+}
+
+gateway_nat() {  # -A|-D ip port transport
+    iptables -w 2 -t nat "$1" POSTROUTING -s "$peer/32" -d "$2/32" -o "$uplink" -p "$4" --dport "$3" -j MASQUERADE
 }
 
 # Full tunnel: everything Windows forwards to WSL that the main table only knows through its
@@ -251,9 +268,10 @@ cleanup() {
     if [[ $dns_published == true ]]; then
         ip route del "$dns_address" via "$peer" dev "$host_link"
     fi
-    if [[ $transport_nat == true ]]; then
-        iptables -w 2 -t nat -D POSTROUTING -s "$peer/32" -d "$gateway_ip/32" -o "$uplink" -p "$transport" --dport "$port" -j MASQUERADE
-    fi
+    local target
+    for target in "${transport_nat[@]}"; do
+        gateway_nat -D $target
+    done
     if [[ $link_created == true ]]; then
         ip link del "$host_link"
     fi
@@ -303,8 +321,27 @@ else
     echo "Could not identify the Windows-facing WSL IPv4 address." >&2
     exit 1
 fi
-gateway_ip=$(getent ahostsv4 "$gateway" | awk 'NR == 1 {address=$1} END {print address}' || true)
-[[ $gateway_ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Could not resolve $gateway." >&2; exit 1; }
+address_of() {
+    getent ahostsv4 "$1" | awk 'NR == 1 {address=$1} END {print address}' || true
+}
+# The namespace has no DNS: every server is resolved here.
+declare -a gateways=()   # "ip port transport"
+if [[ $kind == openvpn ]]; then
+    for server in "${servers[@]}"; do
+        read -r name number protocol <<< "$server"
+        address=$(address_of "$name")
+        if [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            gateways+=("$address $number $protocol")
+        else
+            echo "Could not resolve $name."
+        fi
+    done
+else
+    address=$(address_of "$gateway")
+    [[ ! $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || gateways+=("$address $port tcp")
+fi
+(( ${#gateways[@]} > 0 )) || { echo "Could not resolve $gateway." >&2; exit 1; }
+gateway_ip=${gateways[0]%% *}
 
 if [[ $kind == fortinet ]]; then
     help=$(openfortivpn --help 2>&1 || true)
@@ -359,8 +396,10 @@ ip -n "$namespace" route add "$windows_gateway/32" via "$transit" dev "$peer_lin
 
 registered=true
 forwarding add
-iptables -w 2 -t nat -A POSTROUTING -s "$peer/32" -d "$gateway_ip/32" -o "$uplink" -p "$transport" --dport "$port" -j MASQUERADE
-transport_nat=true
+for target in "${gateways[@]}"; do
+    gateway_nat -A $target
+    transport_nat+=("$target")
+done
 
 # The namespace routes between the uplink and the tunnel. New namespaces copy ip_forward from
 # WSL's initial one, which may be off: set it here (namespace-local, WSL itself is untouched).
@@ -534,7 +573,7 @@ if [[ $authentication == saml ]]; then
 fi
 exec 3<&0
 if [[ $kind == openvpn ]]; then
-    ip netns exec "$namespace" python3 -I ./openvpn.py "$gateway_ip" "$port" "$resolv_file" <&3 3<&- 8>&- &
+    ip netns exec "$namespace" python3 -I ./openvpn.py "$resolv_file" "${gateways[@]}" <&3 3<&- 8>&- &
 else
     ip netns exec "$namespace" unshare --mount --propagation private bash -c '
         mount --bind "$1" /etc/hosts
@@ -565,9 +604,14 @@ while kill -0 "$vpn_pid" 2>/dev/null; do
         exit 1
     fi
     if [[ $ready == false && -n $(ip -n "$namespace" -o -4 addr show dev "$vpn_path" scope global 2>/dev/null) ]]; then
-        if [[ $kind == openvpn ]] && ! grep -q '^# OpenVPN ready' "$resolv_file"; then
-            sleep .25
-            continue
+        if [[ $kind == openvpn ]]; then
+            # The line names the server that answered: its address stays out of any full tunnel.
+            address=$(sed -n 's/^# OpenVPN ready //p' "$resolv_file")
+            if [[ ! $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                sleep .25
+                continue
+            fi
+            gateway_ip=$address
         fi
         if (( tunnel_seen_at == 0 )); then tunnel_seen_at=$SECONDS; fi
         if [[ $planned == false ]]; then

@@ -82,7 +82,7 @@ export function TrayWindow({ enabled }: { enabled: boolean }) {
         {rows.map((row) => {
           const { session } = row;
           const flow = traffic.find((entry) => entry.profile === row.profile);
-          const live = session.state === "starting" || session.state === "connected" || session.state === "stopping";
+          const live = Boolean(session.reconnect) || session.state === "starting" || session.state === "connected" || session.state === "stopping";
           const stuck = session.state === "connected" && flow && !flow.healthy;
           return (
             <li key={row.profile} className="tray-row">
@@ -92,7 +92,7 @@ export function TrayWindow({ enabled }: { enabled: boolean }) {
                   <span className={`chip ${toneOf(row.profile)}`} aria-hidden="true" />{row.name}
                 </button>
                 <div className="tray-state">
-                  {session.prompt ? t("Needs input") : stuck ? <span className="warn">{t("Not responding")}</span> : t(stateNames[session.state])}
+                  {session.prompt ? t("Needs input") : stuck ? <span className="warn">{t("Not responding")}</span> : session.reconnect ? t("Reconnecting") : t(stateNames[session.state])}
                   {session.state === "connected" && session.mode && ` · ${t(session.mode)}`}
                   {flow?.connectedSince && session.state === "connected" && ` · ${duration(now / 1000 - flow.connectedSince)}`}
                 </div>
@@ -108,7 +108,7 @@ export function TrayWindow({ enabled }: { enabled: boolean }) {
                   <button className="action small" onClick={() => act(invoke("show_profile", { profile: row.profile, connect: false }))}>{t("Answer")}</button>
                 ) : live ? (
                   <button className="ghost" disabled={session.state === "stopping"}
-                    onClick={() => act(invoke("disconnect", { profile: row.profile }))}>{t("Disconnect")}</button>
+                    onClick={() => act(invoke("disconnect", { profile: row.profile }))}>{t(session.reconnect ? "Cancel" : "Disconnect")}</button>
                 ) : (
                   <button className="ghost" onClick={() => act(invoke("show_profile", { profile: row.profile, connect: true }))}>
                     {t(session.state === "failed" ? "Retry" : "Connect")}

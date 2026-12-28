@@ -13,7 +13,8 @@ import type {
   Authentication, Backend, Backends, CertificateReview, Learned, Mapping, OpenVpnSource, Origin, Profile, ProfileId, Session, Snapshot, State, Traffic, TunnelMode, VpnKind,
 } from "./types";
 import { rate, stateNames, toneOf, vpnKinds } from "./types";
-import { Activity, Globe2, LayoutDashboard, Map, Radar, RefreshCw, Settings2, Shield, SlidersHorizontal, Waypoints } from "lucide-react";
+import { Layers, Activity, Globe2, LayoutDashboard, Map, Radar, RefreshCw, Settings2, Shield, SlidersHorizontal, Waypoints } from "lucide-react";
+import { Groups } from "./Groups";
 import { Overview } from "./Overview";
 import { Events, useEvents } from "./Events";
 import "./style.css";
@@ -21,10 +22,10 @@ import "./style.css";
 applyTheme(storedTheme());
 
 type Tab = "session" | "routes" | "dns" | "settings" | "log";
-type View = ProfileId | "overview" | "events" | "new" | "dns" | "destinations" | `map:${string}`;
+type View = ProfileId | "overview" | "events" | "new" | "dns" | "destinations" | "groups" | `map:${string}`;
 type Draft = {
   profile: ProfileId | null; kind: VpnKind; name: string; host: string; port: number; username: string; networks: string; excluded: string;
-  authentication: Authentication; samlPort: number; autoDetect: boolean; keepAlive: boolean; rememberPassword: boolean;
+  authentication: Authentication; samlPort: number; autoDetect: boolean; keepAlive: boolean; rememberPassword: boolean; autoReconnect: boolean;
   backend: Backend;
   ovpn?: OpenVpnSource;
 };
@@ -38,7 +39,7 @@ const originNames: Record<Origin, string> = { manual: "yours", detected: "gatewa
 const stateName = (state: State) => t(stateNames[state]);
 const emptyDraft: Draft = {
   profile: null, kind: "fortinet", name: "", host: "", port: 443, username: "", networks: "", excluded: "", authentication: "password",
-  samlPort: 8020, autoDetect: true, keepAlive: false, rememberPassword: false, backend: "wsl",
+  samlPort: 8020, autoDetect: true, keepAlive: false, rememberPassword: false, autoReconnect: false, backend: "wsl",
 };
 /** Installed backends and the helper service, as the installer left them. */
 let installed: Backends = { wsl: true, native: false, helper: false, preferred: "wsl" };
@@ -59,6 +60,8 @@ function App() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [review, setReview] = useState<{ profile: ProfileId; detail: CertificateReview } | null>(null);
+  // Members of a group still to connect. Kept here so it goes on while other pages are open.
+  const [queue, setQueue] = useState<{ group: string; pending: ProfileId[] } | null>(null);
   const [learned, setLearned] = useState<Partial<Record<ProfileId, Learned>>>({});
   const [about, setAbout] = useState(false);
   const [traffic, setTraffic] = useState<Traffic[]>([]);
@@ -150,13 +153,20 @@ function App() {
   const connectProfile = useCallback((id: ProfileId, preview: Mapping[] | null, approval?: string) => void perform(id, async () => {
     setReview(null);
     let planned = preview;
-    if (!planned) {
-      const fresh = await invoke<Snapshot>("refresh");
-      setSnapshot(fresh);
-      setSessions(fresh.profiles.map((profile) => profile.managed));
-      planned = fresh.mappings.filter((row) => row.profile === id);
+    let detail: CertificateReview | null;
+    try {
+      if (!planned) {
+        const fresh = await invoke<Snapshot>("refresh");
+        setSnapshot(fresh);
+        setSessions(fresh.profiles.map((profile) => profile.managed));
+        planned = fresh.mappings.filter((row) => row.profile === id);
+      }
+      detail = await invoke<CertificateReview | null>("connect", { profile: id, preview: planned, approval: approval ?? null });
+    } catch (reason) {
+      // Leaves the error on screen instead of going on with the group.
+      setQueue(null);
+      throw reason;
     }
-    const detail = await invoke<CertificateReview | null>("connect", { profile: id, preview: planned, approval: approval ?? null });
     if (detail) {
       setReview({ profile: id, detail });
       setView(id);
@@ -178,6 +188,16 @@ function App() {
     ...profile,
     managed: sessions.find((session) => session.profile === profile.id) ?? profile.managed,
   }));
+  // The next member waits for whatever is in progress: a sign-in, a certificate review, another action.
+  const settled = !busy && !review && !profiles.some(({ managed }) => managed.state === "starting" || managed.state === "stopping");
+  useEffect(() => {
+    if (!queue || !settled) return;
+    const pending = queue.pending.filter((id) => profiles.some((profile) => profile.id === id && !profile.external && !active(profile.managed.state)));
+    const [next, ...rest] = pending;
+    setQueue(rest.length ? { ...queue, pending: rest } : null);
+    if (next) connectProfile(next, null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queue, settled, connectProfile]);
   const names = Object.fromEntries(profiles.map((profile) => [profile.id, profile.name]));
 
   const journal = useEvents(profiles, snapshot?.mappings);
@@ -231,6 +251,7 @@ function App() {
         {snapshot && profiles.length > 0 && <div className="navigation">
           {([
             ["overview", LayoutDashboard, t("Overview")],
+            ["groups", Layers, t("Groups")],
             ["destinations", Radar, t("Destinations")],
             ["map:", Map, t("All ranges")],
             ["dns", Globe2, t("DNS")],
@@ -258,6 +279,7 @@ function App() {
             </span>
             <span className="channel-state">
               {profile.managed.prompt ? t("Needs input") : profile.external ? profile.externalLabel
+                : profile.managed.reconnect ? t("Reconnecting")
                 : stateName(profile.managed.state) + (profile.managed.mode && profile.managed.state === "connected"
                   ? ` · ${t(profile.managed.mode)}` : "")}
               {profile.managed.state === "connected" && !profile.managed.prompt && (() => {
@@ -300,6 +322,21 @@ function App() {
         {view === "overview" && snapshot && profiles.length > 0 && (
           <Overview profiles={profiles} mappings={snapshot.mappings} traffic={traffic}
             add={() => setView("new")} open={(id, target) => { setTab(target ?? "session"); setView(id); }} />
+        )}
+        {view === "groups" && snapshot && (
+          <Groups groups={snapshot.groups} profiles={profiles} busy={Boolean(busy)}
+            queue={queue && { group: queue.group, waiting: queue.pending.length }}
+            save={(groups) => perform("groups", async () => { await invoke("save_groups", { groups }); await refresh(); })}
+            connect={(group) => { setReview(null); setQueue({ group: group.name, pending: group.members }); }} cancel={() => setQueue(null)}
+            disconnect={(group) => {
+              setQueue(null);
+              void perform("group", async () => {
+                for (const { id, managed } of profiles) {
+                  if (group.members.includes(id) && (managed.reconnect || active(managed.state))) await invoke("disconnect", { profile: id });
+                }
+                setSessions(await invoke<Session[]>("sessions"));
+              });
+            }} open={(id) => { setTab("session"); setView(id); }} />
         )}
         {view === "events" && <Events {...journal} profiles={profiles} />}
         {view?.startsWith("map:") && snapshot && (
@@ -443,11 +480,12 @@ function ProfilePage({ profile, snapshot, tab, setTab, busy, perform, refresh, r
         {tab === "settings" && profile.connection && (
           <>
             {live && <p className="note">{managed.state === "connected"
-              ? t("Keep alive, password saving and route overrides apply now. Disconnect to edit the rest.") : t("Disconnect to edit.")}</p>}
+              ? t("Keep alive, reconnection, password saving and route overrides apply now. Disconnect to edit the rest.") : t("Disconnect to edit.")}</p>}
             <ConnectionForm busy={Boolean(busy) || (live && managed.state !== "connected")} locked={live} initial={{
               ...profile.connection, profile: id, kind: profile.connection.kind ?? "fortinet", networks: profile.connection.networks.join(", "),
               excluded: profile.connection.excluded.join(", "), keepAlive: Boolean(profile.connection.keepAlive),
-              rememberPassword: Boolean(profile.connection.rememberPassword), backend: profile.connection.backend ?? "wsl",
+              rememberPassword: Boolean(profile.connection.rememberPassword),
+              autoReconnect: Boolean(profile.connection.autoReconnect), backend: profile.connection.backend ?? "wsl",
             }} onSave={(draft) => void perform("save", async () => { await saveConnection(draft); await refresh(); })} />
             {profile.savedPassword && (
               <p className="quiet">{t("A password is saved in Windows Credential Manager for this account.")}{" "}
@@ -531,6 +569,15 @@ function SessionTab({ profile, mappings, review, busy, perform, connect, setRevi
 
       {managed.detail && (active(managed.state) || managed.state === "failed") && (
         <p className={managed.state === "failed" ? "alert" : "status-line"}>{tr(managed.detail)}</p>
+      )}
+      {managed.reconnect && (
+        <div className="note row" role="status">
+          <span>{managed.reconnect.seconds === null
+            ? t("Reconnecting, attempt {n} of {limit}.", { n: managed.reconnect.attempt, limit: managed.reconnect.limit })
+            : t("The connection dropped. Attempt {n} of {limit} in {seconds} s.", {
+              n: managed.reconnect.attempt, limit: managed.reconnect.limit, seconds: managed.reconnect.seconds })}</span>
+          <button className="ghost" onClick={() => void perform("reconnect", () => invoke("disconnect", { profile: id }))}>{t("Stop reconnecting")}</button>
+        </div>
       )}
       {managed.notice && <p className="note">{tr(managed.notice)}</p>}
       {profile.blocked && !active(managed.state) && <p className="note">{tr(profile.blocked)}</p>}
@@ -800,7 +847,7 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 }
 
 function ConnectionForm({ initial, busy, locked = false, onSave, onCancel }: {
-  /** locked: connected; only keep alive and the route overrides stay editable. */
+  /** locked: connected; only the live options and the route overrides stay editable. */
   initial: Draft; busy: boolean; locked?: boolean; onSave: (draft: Draft) => void; onCancel?: () => void;
 }) {
   const [draft, setDraft] = useState(initial);
@@ -847,10 +894,12 @@ function ConnectionForm({ initial, busy, locked = false, onSave, onCancel }: {
               <button type="button" className="ghost" disabled={fixed} onClick={pickProfile}>
                 {picking ? t("Checking…") : t("Choose .ovpn file")}
               </button>
-              {draft.ovpn && <b>{draft.host}:{draft.port} · {draft.ovpn.transport.toUpperCase()}</b>}
+              {draft.ovpn && <b>{draft.host}:{draft.port} · {draft.ovpn.transport.toUpperCase()}
+                {(draft.ovpn.remotes?.length ?? 1) > 1 && " · " + t("{n} servers", { n: draft.ovpn.remotes!.length })}</b>}
             </div>
             {draft.ovpn && <span className="quiet">{draft.ovpn.path}</span>}
-            <span className="quiet">{t("Keep this file in place. Use a single TUN server with inline certificates and a verified server name or fingerprint.")}</span>
+            <span className="quiet">{t("Keep this file in place. It needs inline certificates and a verified server name or fingerprint.")}</span>
+            {draft.ovpn?.encryptedKey && <span className="quiet">{t("Its private key is encrypted: the passphrase is asked on each connection.")}</span>}
             {importError && <p className="alert" role="alert">{importError}</p>}
           </div>
         ) : <>
@@ -893,6 +942,11 @@ function ConnectionForm({ initial, busy, locked = false, onSave, onCancel }: {
         onChange={(e) => set({ autoDetect: e.currentTarget.checked })} /> {t("Use gateway routes and DNS")}</label>
       {(!openvpn || draft.backend === "wsl") && <label className="check"><input type="checkbox" checked={draft.keepAlive} disabled={busy}
         onChange={(e) => set({ keepAlive: e.currentTarget.checked })} /> {t("Keep alive (traffic every 5 minutes)")}</label>}
+      <label className="check remember"><input type="checkbox" checked={draft.autoReconnect} disabled={busy}
+        onChange={(e) => set({ autoReconnect: e.currentTarget.checked })} />
+        <span>{t("Reconnect after an unexpected drop")}
+          <span className="quiet">{t("If it needs a code, a browser sign-in or Windows approval, it is tried once and then paused.")}</span></span>
+      </label>
       {draft.authentication === "password" && (!openvpn || draft.ovpn?.password) && (
         <label className="check remember"><input type="checkbox" checked={draft.rememberPassword} disabled={busy}
           onChange={(e) => set({ rememberPassword: e.currentTarget.checked })} />

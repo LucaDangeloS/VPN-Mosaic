@@ -1,8 +1,11 @@
 # The elevated Windows half of a WSL session. Started from the session folder through a UAC
 # prompt (launch.ps1), or by the VPNMosaic helper service from the installation's own helpers
-# folder with -Session naming the caller's session folder.
-param([string]$Session = $PSScriptRoot)
+# folder with -Session naming the caller's session folder and -UserToken the caller's unelevated
+# identity. Every access to that folder goes through Invoke-AsUser or the *-Text/*-File helpers
+# (cleanup.ps1). It never starts WSL: programs started from WSL would inherit the elevation.
+param([string]$Session = $PSScriptRoot, [long]$UserToken = 0)
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
 $statusPath = Join-Path $Session 'status.txt'
 $stopPath = Join-Path $Session 'stop'
 $linuxStopPath = Join-Path $Session 'linux-stop'
@@ -15,8 +18,6 @@ $appliedPlan = ''
 $dnsRule = $null
 $child = $null
 $failure = $null
-$samlListener = $null
-$samlWait = $null
 $detecting = $false
 $modePath = Join-Path $Session 'tunnel-mode.txt'
 $modeAckPath = Join-Path $Session 'windows-mode.txt'
@@ -29,11 +30,11 @@ $chainRule = $null
 $foundRule = $null
 $sessionsPath = Split-Path -Parent $Session
 
-function Set-Status($State, $Detail) {
-    [IO.File]::WriteAllText($statusPath, "$State`n$Detail")
-}
+. (Join-Path $PSScriptRoot 'cleanup.ps1') -UserToken $UserToken
 
-. (Join-Path $PSScriptRoot 'cleanup.ps1')
+function Set-Status($State, $Detail) {
+    Write-Text $statusPath "$State`n$Detail"
+}
 
 # Another VPN client (FortiClient, OpenVPN, WireGuard...) that carries all traffic owns the
 # defaults: a full tunnel here would capture its traffic. Its default or half-default routes on
@@ -63,10 +64,7 @@ function Get-ForeignFullTunnel {
 # the VPN does not route, and the app re-plans while connected (merges, conflicts, new routes).
 function Sync-Routes([switch]$Initial) {
     $listing = Join-Path $Session 'linux-routes.txt'
-    $wanted = @()
-    if (Test-Path -LiteralPath $listing) {
-        $wanted = @([IO.File]::ReadAllLines($listing) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    }
+    $wanted = @("$(Read-Text $listing)" -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     foreach ($prefix in @($script:planRoutes.Keys)) {
         if ($prefix -notin $wanted) {
             Remove-NetRoute -InputObject $script:planRoutes[$prefix] -Confirm:$false -ErrorAction SilentlyContinue
@@ -96,7 +94,7 @@ function Sync-Routes([switch]$Initial) {
             -NextHop $nextHop.IPAddressToString -InterfaceIndex $wslRoute.InterfaceIndex
     }
     # The crash cleanup (Clear-StaleWindowsObjects) removes exactly these.
-    [IO.File]::WriteAllLines((Join-Path $Session 'windows-routes.txt'), [string[]]@($script:planRoutes.Keys))
+    Write-Text (Join-Path $Session 'windows-routes.txt') (@($script:planRoutes.Keys | ForEach-Object { "$_`r`n" }) -join '')
     if ($skipped.Count) { Write-Host "Waiting for a new plan: $($skipped -join ', ') overlap other routes." }
 }
 
@@ -117,12 +115,12 @@ function Sync-HostsCopy {
     $copy = Join-Path $sessionsPath 'windows-hosts.txt'
     $text = ''
     if (Test-Path -LiteralPath $source) { $text = [IO.File]::ReadAllText($source) }
-    $current = $null
-    if (Test-Path -LiteralPath $copy) { $current = [IO.File]::ReadAllText($copy) }
-    if ($current -cne $text) {
-        $temporary = "$copy.tmp"
-        [IO.File]::WriteAllText($temporary, $text, [Text.UTF8Encoding]::new($false))
-        Move-Item -LiteralPath $temporary -Destination $copy -Force
+    if ((Read-Text $copy) -cne $text) {
+        Invoke-AsUser {
+            $temporary = "$copy.tmp"
+            [IO.File]::WriteAllText($temporary, $text, [Text.UTF8Encoding]::new($false))
+            Move-Item -LiteralPath $temporary -Destination $copy -Force
+        }
     }
 }
 
@@ -134,17 +132,15 @@ function Sync-ChainRule([switch]$Off) {
     $servers = @()
     $addressPath = Join-Path $Session 'chain-address.txt'
     $orderPath = Join-Path $sessionsPath 'dns-chain.json'
-    if (-not $Off -and $script:appliedMode -eq 'split' -and (Test-Path -LiteralPath $addressPath) -and (Test-Path -LiteralPath $orderPath)) {
+    if (-not $Off -and $script:appliedMode -eq 'split' -and (Test-File $addressPath) -and (Test-File $orderPath)) {
         $order = @()
-        try { $order = @((Get-Content -LiteralPath $orderPath -Raw | ConvertFrom-Json).order) } catch { }
-        $full = @(Get-ChildItem -LiteralPath $sessionsPath -Directory -ErrorAction SilentlyContinue | Where-Object {
-            $mode = Join-Path $_.FullName 'windows-mode.txt'
-            (Test-Path -LiteralPath $mode) -and ([IO.File]::ReadAllText($mode).Trim() -in 'full', 'learn')
-        })
-        $address = [IO.File]::ReadAllText($addressPath).Trim()
+        try { $order = @((Read-Text $orderPath | ConvertFrom-Json).order) } catch { }
+        $folders = @(Invoke-AsUser { Get-ChildItem -LiteralPath $sessionsPath -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName })
+        $full = @($folders | Where-Object { "$(Read-Text (Join-Path $_ 'windows-mode.txt'))".Trim() -in 'full', 'learn' })
+        $address = "$(Read-Text $addressPath)".Trim()
         if ($order.Count -and -not $full.Count -and $address -match '^\d{1,3}(\.\d{1,3}){3}$') {
             $system = @(Get-SystemDns)
-            [IO.File]::WriteAllLines((Join-Path $sessionsPath 'system-dns.txt'), [string[]]$system)
+            Write-Text (Join-Path $sessionsPath 'system-dns.txt') (@($system | ForEach-Object { "$_`r`n" }) -join '')
             $servers = @($address) + $system
         }
     }
@@ -168,11 +164,11 @@ function Sync-FoundRule([switch]$Off) {
     $names = @()
     $listPath = Join-Path $Session 'chain-names.txt'
     $resolver = if ($request -and $request.dns -and $request.dns.address) { ($request.dns.address -split '/')[0] } else { '' }
-    if (-not $Off -and $resolver -match '^\d{1,3}(\.\d{1,3}){3}$' -and (Test-Path -LiteralPath $listPath)) {
+    if (-not $Off -and $resolver -match '^\d{1,3}(\.\d{1,3}){3}$' -and (Test-File $listPath)) {
         $suffixes = @($request.dns.suffixes)
         $ours = if ($script:foundRule) { @($script:foundRule.Namespace) } else { @() }
         $taken = @(Get-DnsClientNrptRule | Where-Object { $_.Name -ne $script:foundRule.Name } | ForEach-Object { $_.Namespace })
-        $names = @([IO.File]::ReadAllLines($listPath) | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object {
+        $names = @("$(Read-Text $listPath)" -split "`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object {
             $name = $_
             $name.Length -le 253 -and $name -match '^[a-z0-9_]([a-z0-9_-]{0,62})(\.[a-z0-9_]([a-z0-9_-]{0,62}))+$' -and
                 -not ($suffixes | Where-Object { $name -eq $_ -or $name.EndsWith(".$_") }) -and
@@ -214,7 +210,7 @@ function Set-TunnelMode([string]$Mode) {
         if ($taken) {
             $Mode = 'split'
             $note = " Another VPN carries all traffic ($taken). Split tunnel keeps both working."
-            [IO.File]::WriteAllText($modePath, 'split')
+            Write-Text $modePath 'split'
         } else {
             Sync-ChainRule -Off
             foreach ($half in '0.0.0.0/1', '128.0.0.0/1') {
@@ -237,7 +233,7 @@ function Set-TunnelMode([string]$Mode) {
         Remove-FullTunnel
     }
     $script:appliedMode = $Mode
-    [IO.File]::WriteAllText($modeAckPath, $Mode)
+    Write-Text $modeAckPath $Mode
     $detail = switch ($Mode) {
         'full' { 'All traffic and DNS go through this VPN.' }
         'learn' { 'All traffic goes through this VPN. Recording routes and names.' }
@@ -263,9 +259,9 @@ function Get-CidrRange([string]$Cidr) {
 
 $guard = $null
 try {
-    $guard = [IO.File]::Open((Join-Path $Session 'session.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-    if (Test-Path -LiteralPath $stopPath) { return }
-    $request = Get-Content -LiteralPath (Join-Path $Session 'request.json') -Raw | ConvertFrom-Json
+    $guard = Invoke-AsUser { [IO.File]::Open((Join-Path $Session 'session.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+    if (Test-File $stopPath) { return }
+    $request = Read-Text (Join-Path $Session 'request.json') | ConvertFrom-Json
     # Connection slots vpn1 to vpn250; the name goes into NRPT rule names and the WSL command line.
     if ("$($request.profile)" -cnotmatch '^vpn([1-9][0-9]{0,2})$' -or [int]$Matches[1] -gt 250) { throw 'Unknown VPN profile.' }
     if ($request.connection.kind -ceq 'openvpn') {
@@ -274,29 +270,18 @@ try {
     } elseif ($request.pin -cnotmatch '^[0-9a-f]{64}$') {
         throw 'The gateway certificate has not been approved.'
     }
-    if ($request.connection.authentication -eq 'saml') {
-        . (Join-Path $PSScriptRoot 'saml.ps1')
-        $samlPort = [int]$request.connection.samlPort
-        if ($samlPort -lt 1 -or $samlPort -gt 65535) { throw 'Invalid browser callback port.' }
-        $samlListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $samlPort)
-        $samlListener.ExclusiveAddressUse = $true
-        try {
-            $samlListener.Start()
-        } catch {
-            throw "Could not listen on Windows loopback port $samlPort. Close the other app using that port and reconnect."
-        }
-    }
     # The desktop app starts the WSL side (as WSL root, without a window) and relays its prompts
-    # into its own UI. It answers windows-started with the process ID of that wsl.exe.
-    $wsl = (Get-Command wsl.exe -CommandType Application | Select-Object -First 1).Source
+    # into its own UI, including the browser sign-in. It answers windows-started with the process
+    # ID of that wsl.exe.
     try { Sync-HostsCopy } catch { Write-Host "Could not copy the hosts file: $($_.Exception.Message)" }
     $pidPath = Join-Path $Session 'wsl-pid.txt'
-    [IO.File]::WriteAllText((Join-Path $Session 'windows-started'), '')
+    Write-Text (Join-Path $Session 'windows-started') ''
     $waited = [Diagnostics.Stopwatch]::StartNew()
     while (-not $child) {
-        if (Test-Path -LiteralPath $stopPath) { return }
-        if (Test-Path -LiteralPath $pidPath) {
-            $child = Get-Process -Id ([int]([IO.File]::ReadAllText($pidPath).Trim())) -ErrorAction SilentlyContinue
+        if (Test-File $stopPath) { return }
+        $started = "$(Read-Text $pidPath)".Trim()
+        if ($started -match '^\d{1,9}$') {
+            $child = Get-Process -Id ([int]$started) -ErrorAction SilentlyContinue
             if (-not $child) { throw 'The WSL tunnel stopped before it started. Check the session log in VPNMosaic.' }
         } elseif ($waited.Elapsed.TotalSeconds -ge 20) {
             throw 'VPNMosaic did not start the WSL tunnel. Keep the app open while connecting.'
@@ -304,85 +289,47 @@ try {
             Start-Sleep -Milliseconds 100
         }
     }
-    if ($samlListener) {
-        Set-Status starting 'Preparing browser sign-in.'
-    } else {
-        Set-Status starting 'Signing in to the VPN gateway.'
-    }
+    if ($request.connection.authentication -ne 'saml') { Set-Status starting 'Signing in to the VPN gateway.' }
     # Crash leftovers go while the user signs in: no route is installed before linux-ready.txt.
     # This also pays the slow first NetTCPIP and DnsClient calls off the critical path.
     try {
         Clear-StaleWindowsObjects (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Session))) $Session
     } catch {
-        Add-Content -LiteralPath (Join-Path $Session 'session.log') -Value "Could not remove objects left by an earlier session: $($_.Exception.Message)" -ErrorAction SilentlyContinue
+        $problem = "Could not remove objects left by an earlier session: $($_.Exception.Message)"
+        Invoke-AsUser { Add-Content -LiteralPath (Join-Path $Session 'session.log') -Value $problem -ErrorAction SilentlyContinue }
     }
     $null = Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue
     $null = Get-DnsClientNrptRule -ErrorAction SilentlyContinue
-    while (-not (Test-Path -LiteralPath $readyPath)) {
-        if (Test-Path -LiteralPath $stopPath) { return }
-        if ($child.HasExited -or (Test-Path -LiteralPath $endingPath)) {
+    while (-not (Test-File $readyPath)) {
+        if (Test-File $stopPath) { return }
+        if ($child.HasExited -or (Test-File $endingPath)) {
             throw 'The WSL tunnel stopped before it was ready. Check the session log in VPNMosaic.'
         }
-        if (-not $detecting -and (Test-Path -LiteralPath (Join-Path $Session 'detected.json'))) {
+        if (-not $detecting -and (Test-File (Join-Path $Session 'detected.json'))) {
             $detecting = $true
             Set-Status starting 'Signed in. Planning routes.'
         }
-        if ($samlListener) {
-            if (-not $samlWait -and (Test-Path -LiteralPath (Join-Path $Session 'saml-ready'))) {
-                Set-Status starting 'Complete VPN sign-in in your browser.'
-                [IO.File]::WriteAllText((Join-Path $Session 'saml-browser'), '')
-                $samlWait = [Diagnostics.Stopwatch]::StartNew()
-            }
-            if ($samlWait) {
-                if (Test-Path -LiteralPath (Join-Path $Session 'saml-browser-failed')) {
-                    throw 'Could not open the Windows default browser. Check the default HTTPS app and reconnect.'
-                }
-                if ($samlWait.Elapsed.TotalMinutes -ge 5) { throw 'Browser sign-in timed out. Connect again to retry.' }
-                if ($samlListener.Pending()) {
-                    $browser = $samlListener.AcceptTcpClient()
-                    try {
-                        $stream = $browser.GetStream()
-                        try { $id = Read-SamlCallback $stream $samlPort } catch { $id = $null }
-                        if (-not $id) {
-                            Send-SamlResponse $stream '400 Bad Request' 'This request did not contain a valid VPN sign-in response.'
-                        } else {
-                            if (Test-Path -LiteralPath $stopPath) { return }
-                            [IO.File]::WriteAllText((Join-Path $Session 'saml-start'), '')
-                            try { $forwarded = Send-SamlToWsl $wsl $request.profile $samlPort $id } catch { $forwarded = $false }
-                            $id = $null
-                            if (-not $forwarded) {
-                                Send-SamlResponse $stream '502 Bad Gateway' 'VPNMosaic could not deliver sign-in to the tunnel. Reconnect in the app.'
-                                throw 'Could not deliver browser sign-in to OpenFortiVPN. Check the session log in VPNMosaic.'
-                            }
-                            Send-SamlResponse $stream '200 OK' 'Sign-in returned to VPNMosaic. Check the app for tunnel status. You can close this tab.'
-                            $samlListener.Stop()
-                            $samlListener = $null
-                            Set-Status starting 'Waiting for the VPN tunnel.'
-                        }
-                    } finally {
-                        $browser.Dispose()
-                    }
-                }
-            }
-        }
+        # The app's half of the sign-in (browser callback) failed: its reason is the session's.
+        $reason = "$(Read-Text (Join-Path $Session 'app-failed'))".Trim()
+        if ($reason) { throw $reason }
         Start-Sleep -Milliseconds 250
     }
 
-    if ($child.HasExited -or (Test-Path -LiteralPath $endingPath)) {
+    if ($child.HasExited -or (Test-File $endingPath)) {
         throw 'The WSL tunnel stopped before its Windows routes were installed.'
     }
-    $nextHop = [ipaddress](Get-Content -LiteralPath $readyPath -Raw).Trim()
+    $nextHop = [ipaddress](Read-Text $readyPath).Trim()
     if ($nextHop.AddressFamily -ne 'InterNetwork') { throw 'The WSL tunnel reported an invalid IPv4 next hop.' }
     $wslRoute = Find-NetRoute -RemoteIPAddress $nextHop.IPAddressToString |
         Where-Object { $_.DestinationPrefix -and $_.NextHop -eq '0.0.0.0' } | Select-Object -First 1
     if (-not $wslRoute) { throw "Windows cannot reach WSL directly at $nextHop." }
 
     # Auto-detection rewrites the mappings and DNS plan after the tunnel comes up.
-    $request = Get-Content -LiteralPath (Join-Path $Session 'request.json') -Raw | ConvertFrom-Json
+    $request = Read-Text (Join-Path $Session 'request.json') | ConvertFrom-Json
     # Check again after login: a route may have appeared since the UI preview.
     Sync-Routes -Initial
     # The tunnel's own transport must never enter a full tunnel (this one's or another profile's).
-    $gatewayIp = [ipaddress](Get-Content -LiteralPath (Join-Path $Session 'gateway-ip.txt') -Raw).Trim()
+    $gatewayIp = [ipaddress](Read-Text (Join-Path $Session 'gateway-ip.txt')).Trim()
     $gatewayPrefix = "$($gatewayIp.IPAddressToString)/32"
     $uplink = Find-NetRoute -RemoteIPAddress $gatewayIp.IPAddressToString | Where-Object { $_.DestinationPrefix } | Select-Object -First 1
     if (-not $uplink -or $uplink.InterfaceIndex -eq $wslRoute.InterfaceIndex) {
@@ -392,7 +339,7 @@ try {
     if ($uplink -and $uplink.DestinationPrefix -ne $gatewayPrefix) {
         $routes += New-NetRoute -PolicyStore ActiveStore -DestinationPrefix $gatewayPrefix -NextHop $uplink.NextHop -InterfaceIndex $uplink.InterfaceIndex
         # Recorded so a crash can be cleaned up without touching another client's route.
-        [IO.File]::WriteAllText((Join-Path $Session 'gateway-route.txt'), "$gatewayPrefix $($uplink.NextHop) $($uplink.InterfaceIndex)")
+        Write-Text (Join-Path $Session 'gateway-route.txt') "$gatewayPrefix $($uplink.NextHop) $($uplink.InterfaceIndex)"
     }
     if ($request.dns -and @($request.dns.suffixes).Count) {
         $namespaces = @($request.dns.suffixes | ForEach-Object { $_; ".$_" })
@@ -415,12 +362,10 @@ try {
     $foreignCheck = [Diagnostics.Stopwatch]::StartNew()
     $chainCheck = [Diagnostics.Stopwatch]::StartNew()
     try { Sync-ChainRule } catch { Write-Host "Could not set the DNS chain: $($_.Exception.Message)" }
-    while (-not $child.HasExited -and -not (Test-Path -LiteralPath $stopPath) -and -not (Test-Path -LiteralPath $endingPath)) {
-        $wanted = 'split'
-        if (Test-Path -LiteralPath $modePath) { $wanted = ([IO.File]::ReadAllText($modePath)).Trim() }
+    while (-not $child.HasExited -and -not (Test-File $stopPath) -and -not (Test-File $endingPath)) {
+        $wanted = "$(Read-Text $modePath)".Trim()
         if ($wanted -notin 'full', 'learn') { $wanted = 'split' }
-        $linuxMode = ''
-        if (Test-Path -LiteralPath $linuxModePath) { $linuxMode = ([IO.File]::ReadAllText($linuxModePath)).Trim() }
+        $linuxMode = "$(Read-Text $linuxModePath)".Trim()
         # Windows sends everything to WSL only once WSL took it on (it refuses a VPN without an
         # internet route, and falls back from learn to full when the learner fails).
         $target = if ($wanted -eq 'split') { 'split' } elseif ($linuxMode -in 'full', 'learn') { $linuxMode } else { $null }
@@ -428,16 +373,14 @@ try {
             try { Set-TunnelMode $target } catch { Set-Status connected "Could not switch the tunnel mode. $($_.Exception.Message)" }
         }
         if ($linuxMode -eq 'refused') {
-            [IO.File]::WriteAllText($linuxModePath, 'split')
+            Write-Text $linuxModePath 'split'
             Set-Status connected "$splitDetail This VPN has no internet route: staying in Split."
         }
-        if (Test-Path -LiteralPath $planAck) {
-            $version = [IO.File]::ReadAllText($planAck).Trim()
-            if ($version -ne $appliedPlan) {
-                try { Sync-Routes } catch { Write-Host "Could not apply the new route plan: $($_.Exception.Message)" }
-                $appliedPlan = $version
-                [IO.File]::WriteAllText((Join-Path $Session 'windows-plan.txt'), $version)
-            }
+        $version = "$(Read-Text $planAck)".Trim()
+        if ($version -and $version -ne $appliedPlan) {
+            try { Sync-Routes } catch { Write-Host "Could not apply the new route plan: $($_.Exception.Message)" }
+            $appliedPlan = $version
+            Write-Text (Join-Path $Session 'windows-plan.txt') $version
         }
         # Every 2 s: the DNS chain follows mode changes (any session's), its settings and the system DNS.
         if ($chainCheck.Elapsed.TotalSeconds -ge 2) {
@@ -451,21 +394,20 @@ try {
             $foreignCheck.Restart()
             $taken = Get-ForeignFullTunnel
             if ($taken) {
-                [IO.File]::WriteAllText($modePath, 'split')
+                Write-Text $modePath 'split'
                 Set-TunnelMode 'split'
                 Set-Status connected "$splitDetail Back to Split: another VPN carries all traffic ($taken)."
             }
         }
         Start-Sleep -Milliseconds 250
     }
-    if (-not (Test-Path -LiteralPath $stopPath)) {
+    if (-not (Test-File $stopPath)) {
         throw 'The VPN disconnected.'
     }
 } catch {
     $failure = $_.Exception.Message
     Write-Host $failure -ForegroundColor Red
 } finally {
-    if ($samlListener) { $samlListener.Stop() }
     if ($guard) {
         Set-Status stopping 'Disconnecting.'
         try { Sync-ChainRule -Off } catch { $failure = "Could not remove the DNS chain rule. $($_.Exception.Message)" }
@@ -475,7 +417,7 @@ try {
         } catch {
             $failure = "Could not remove the full tunnel routes. $($_.Exception.Message)"
         }
-        if (Test-Path -LiteralPath $modeAckPath) { Remove-Item -LiteralPath $modeAckPath -Force }
+        try { Remove-File $modeAckPath } catch { }
         if ($dnsRule) {
             try {
                 Remove-DnsClientNrptRule -Name $dnsRule.Name -Force -ErrorAction Stop
@@ -496,14 +438,14 @@ try {
         # Keep the records only when something is left for the next connection to clean.
         if (-not $routesLeft) {
             foreach ($record in 'gateway-route.txt', 'windows-routes.txt') {
-                Remove-Item -LiteralPath (Join-Path $Session $record) -Force -ErrorAction SilentlyContinue
+                try { Remove-File (Join-Path $Session $record) } catch { }
             }
         }
         if ($child -and -not $child.HasExited) {
             # Acknowledge route cleanup before WSL withdraws its routes.
-            [IO.File]::WriteAllText($linuxStopPath, '')
+            Write-Text $linuxStopPath ''
             # Keep ownership of this session while an interactive sudo prompt or VPN process is open.
-            while (-not $child.HasExited -and -not (Test-Path -LiteralPath $endedPath)) {
+            while (-not $child.HasExited -and -not (Test-File $endedPath)) {
                 Start-Sleep -Milliseconds 250
             }
         }

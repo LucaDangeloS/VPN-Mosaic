@@ -261,35 +261,11 @@ impl Gateway {
     /// Browser sign-in: the gateway redirects the browser to a local callback with an id, which
     /// is exchanged for the session cookie. The callback is checked like the WSL backend's.
     pub fn saml_login(&mut self, port: u16, ui: &mut dyn Ui) -> Result<()> {
-        let listener = TcpListener::bind(("127.0.0.1", port))
-            .map_err(|error| format!("Could not listen on 127.0.0.1:{port} for the browser sign-in: {error}"))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let callback = Callback::listen(port)?;
         ui.progress("Complete VPN sign-in in your browser.");
-        ui.open_browser(&format!("https://{}:{}/remote/saml/start?redirect=1", self.host, self.port));
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let id = loop {
-            if ui.cancelled() {
-                return Err("Cancelled.".into());
-            }
-            if Instant::now() > deadline {
-                return Err("The browser sign-in did not finish within 5 minutes.".into());
-            }
-            match listener.accept() {
-                Ok((mut socket, _)) => {
-                    socket.set_nonblocking(false).ok();
-                    socket.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                    match read_callback(&mut socket, port) {
-                        Some(id) => {
-                            respond(&mut socket, "200 OK", "VPNMosaic received the sign-in. You can close this tab.");
-                            break id;
-                        }
-                        None => respond(&mut socket, "400 Bad Request", "This is not a VPN sign-in callback."),
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(200)),
-                Err(error) => return Err(format!("The browser callback failed: {error}")),
-            }
-        };
+        ui.open_browser(&saml_url(&self.host, self.port));
+        let (id, mut socket) = callback.wait(&|| ui.cancelled())?;
+        respond(&mut socket, "200 OK", "VPNMosaic received the sign-in. You can close this tab.");
         ui.progress("Signed in. Opening the tunnel.");
         self.request("GET", &format!("/remote/saml/auth_id?id={id}"), "")?;
         if !self.signed_in() {
@@ -331,6 +307,52 @@ fn tls_error(action: &str, error: &std::io::Error) -> String {
     format!("Could not {action}: {error}")
 }
 
+/// Where a FortiGate starts a browser sign-in.
+pub fn saml_url(host: &str, port: u16) -> String {
+    format!("https://{host}:{port}/remote/saml/start?redirect=1")
+}
+
+/// The loopback listener a browser sign-in returns to. The native engine uses it for its own
+/// sign-in, and the app for WSL sessions.
+pub struct Callback {
+    listener: TcpListener,
+    port: u16,
+}
+
+impl Callback {
+    pub fn listen(port: u16) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|_| format!("Could not listen on Windows loopback port {port}. Close the other app using that port and reconnect."))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(Self { listener, port })
+    }
+
+    /// The sign-in id, and the browser's connection to `respond` to.
+    pub fn wait(self, cancelled: &dyn Fn() -> bool) -> Result<(String, TcpStream)> {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            if cancelled() {
+                return Err("Cancelled.".into());
+            }
+            if Instant::now() > deadline {
+                return Err("Browser sign-in timed out. Connect again to retry.".into());
+            }
+            match self.listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket.set_nonblocking(false).ok();
+                    socket.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                    match read_callback(&mut socket, self.port) {
+                        Some(id) => return Ok((id, socket)),
+                        None => respond(&mut socket, "400 Bad Request", "This is not a VPN sign-in callback."),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(200)),
+                Err(error) => return Err(format!("The browser callback failed: {error}")),
+            }
+        }
+    }
+}
+
 fn read_callback(socket: &mut TcpStream, port: u16) -> Option<String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -366,7 +388,7 @@ pub fn callback_id(head: &str, port: u16) -> Option<String> {
     (value == format!("127.0.0.1:{port}") || value == format!("localhost:{port}")).then(|| id.to_owned())
 }
 
-fn respond(socket: &mut TcpStream, status: &str, message: &str) {
+pub fn respond(socket: &mut TcpStream, status: &str, message: &str) {
     let body = format!("<!doctype html><meta charset=utf-8><title>VPNMosaic</title><p>{message}</p><script>history.replaceState(null, '', '/')</script>");
     let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n", body.len());
     let _ = socket.write_all(format!("{head}{body}").as_bytes());
@@ -656,6 +678,27 @@ mod tests {
         assert_eq!(callback_id("POST /?id=abc HTTP/1.1\r\nHost: 127.0.0.1:8020", 8020), None);
         assert_eq!(callback_id("GET /?id=a%2Fb HTTP/1.1\r\nHost: 127.0.0.1:8020", 8020), None);
         assert_eq!(callback_id("GET /?id=abc HTTP/1.1\r\nHost: 127.0.0.1:9000", 8020), None);
+    }
+
+    #[test]
+    fn the_callback_listener_ignores_other_requests_and_holds_its_port() {
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let callback = Callback::listen(port).unwrap();
+        assert!(Callback::listen(port).is_err());
+        let browser = std::thread::spawn(move || {
+            ["evil.example", "127.0.0.1"].map(|host| {
+                let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                socket.write_all(format!("GET /?id=Ab-1 HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes()).unwrap();
+                let mut text = String::new();
+                let _ = socket.read_to_string(&mut text);
+                text.split("\r\n").next().unwrap_or_default().to_owned()
+            })
+        });
+        let (id, mut socket) = callback.wait(&|| false).unwrap();
+        assert_eq!(id, "Ab-1");
+        respond(&mut socket, "200 OK", "done");
+        drop(socket);
+        assert_eq!(browser.join().unwrap(), ["HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK"]);
     }
 
     #[test]

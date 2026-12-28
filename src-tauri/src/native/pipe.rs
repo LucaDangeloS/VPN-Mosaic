@@ -8,7 +8,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
         HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT, LocalFree,
     },
     Security::{
@@ -30,6 +30,10 @@ use windows_sys::Win32::{
 };
 
 type Result<T> = std::result::Result<T, String>;
+
+/// FILE_GENERIC_READ | FILE_GENERIC_WRITE without FILE_CREATE_PIPE_INSTANCE (0x4): what a client
+/// needs. The broker's access rules grant interactive users exactly this.
+const CLIENT_ACCESS: u32 = 0x12019b;
 
 struct Handle(HANDLE);
 
@@ -258,7 +262,7 @@ pub fn connect(name: &str, identify_only: bool, timeout: Duration) -> Result<Pip
         let flags = FILE_FLAG_OVERLAPPED | if identify_only { SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION } else { 0 };
         // SAFETY: valid path; the handle is owned by Handle.
         let handle = unsafe {
-            CreateFileW(path.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut())
+            CreateFileW(path.as_ptr(), CLIENT_ACCESS, 0, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut())
         };
         if handle != INVALID_HANDLE_VALUE {
             return Ok(Pipe { handle: Arc::new(Handle(handle)) });
@@ -290,6 +294,22 @@ pub fn valid_session_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clients_of_a_restricted_pipe_can_talk_but_not_serve_it() {
+        let name = random_name().unwrap();
+        // The broker's rules, for this user only (no administrator or SYSTEM entry to fall back on).
+        let sddl = "D:P(A;;0x12019b;;;IU)";
+        let server = Server::create(&name, Some(sddl), false).unwrap();
+        let client = std::thread::spawn({
+            let name = name.clone();
+            move || connect(&name, false, Duration::from_secs(5)).map(|mut pipe| pipe.write_all(b"hi\n").is_ok())
+        });
+        let mut pipe = server.accept(Some(Duration::from_secs(5)), &|| true).unwrap();
+        assert_eq!(pipe.read_line(&mut Vec::new(), 64).unwrap().as_deref(), Some("hi"));
+        assert!(client.join().unwrap().unwrap());
+        assert!(Server::create(&name, Some(sddl), false).is_err());
+    }
 
     #[test]
     fn session_pipes_round_trip_lines_in_both_directions() {
