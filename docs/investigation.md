@@ -59,14 +59,22 @@ Recommendation: option 2 for the long term. It also unlocks unattended reconnect
 
 ## Status in 0.7.0
 
-OpenVPN now has an initial [profile importer and two execution paths](README.md#add-an-openvpn-connection-07). WSL uses the distribution's OpenVPN client in a network namespace. Native Windows uses the separately installed OpenVPN Community 2.7 client and a dedicated DCO adapter. The installer selects WSL by default only when it finds a registered WSL 2 distribution.
+OpenVPN now has an initial [profile importer and two execution paths](guide.md#add-an-openvpn-connection). WSL uses the distribution's OpenVPN client in a network namespace. Native Windows uses the separately installed OpenVPN Community 2.7 client and a dedicated DCO adapter. The installer selects WSL by default only when it finds a registered WSL 2 distribution.
 
 The isolated WSL tests exercised real UDP and TCP tunnels, route and DNS detection, traffic and cleanup. Live native adapter creation, routing, NRPT and teardown are still pending. Further profile compatibility work includes encrypted keys, multiple remotes and interactive MFA.
 
+## Status in 0.8.0
+
+| Area | Result |
+|---|---|
+| Reconnection | Done, off by default. Attempts that need the user are made once, then it pauses. A changed certificate always waits for a review. |
+| Groups | Done as a queue in the main window. Members keep their own sign-in and review. |
+| OpenVPN | Several servers, encrypted keys, static and dynamic challenges, pending text codes and browser sign-in, driven over the management interface. Tested in WSL with real OpenVPN 2.6 peers. The native path shares the rules but was only unit-tested. |
+| Helper service | The 0.5 session-folder issue is closed: elevated scripts open that folder only while impersonating the user, and start with a clean environment. Not yet exercised with an installed service. |
+
 ### Remaining work
 
-- **Connection management** — Grouped connections and automatic reconnect remain open. Define how to handle MFA and certificate changes before retrying unattended.
-- **Native Windows** — Overlap translation, DNS relay chaining and rewriting, Learn mode and DTLS remain open. Verify real Wintun, routes, NRPT, broker operation and password, OTP and SAML flows on a test machine with a real gateway. The broker session-folder issue in the 0.5 notes remains open.
+- **Native Windows** — Overlap translation, DNS relay chaining and rewriting, Learn mode and DTLS remain open. Verify real Wintun, DCO, routes, NRPT, helper service operation and every sign-in type on a test machine with a real gateway.
 - **Monitoring** — Recent destinations cover established IPv4 TCP connections only. Routing applies to an IP, which may serve several sites. Active latency measurements would need a per-VPN target. The chart currently reports sample freshness.
 
 ## Current capabilities worth preserving
@@ -77,7 +85,7 @@ The isolated WSL tests exercised real UDP and TCP tunnels, route and DNS detecti
 - Manual route decisions take priority over learned routes. Connected sessions can adapt to changed routes. Only one managed VPN can carry full or learn mode at a time.
 - The app prompts for certificate approval, passwords, MFA codes and browser SSO. A new gateway leaf requires user review. The existing session flow keeps passwords out of configuration and session files.
 
-See the [desktop guide](README.md), [planner](src-tauri/src/planner.rs), [controller](src-tauri/src/desktop.rs), [WSL session](src-tauri/helpers/session.sh) and [DNS relay](src-tauri/helpers/dns.py).
+See the [desktop guide](guide.md), [planner](../src-tauri/src/planner.rs), [controller](../src-tauri/src/desktop.rs), [WSL session](../src-tauri/helpers/session.sh) and [DNS relay](../src-tauri/helpers/dns.py).
 
 ## Reference projects
 
@@ -122,7 +130,7 @@ The service samples sing-box connections, associates them with an exit and calcu
 
 ### Optional password storage
 
-Add an **unchecked, per-connection checkbox** to both **Add connection** and the existing VPN’s **Settings** tab. Both surfaces use the same [ConnectionForm](src/main.tsx#L679). Show it for **Password + code** and hide it for **Browser (SAML)**.
+Add an **unchecked, per-connection checkbox** to both **Add connection** and the existing VPN’s **Settings** tab. Both surfaces use the same [ConnectionForm](../src/main.tsx#L679). Show it for **Password + code** and hide it for **Browser (SAML)**.
 
 > ☐ Remember password in Windows Credential Manager  
 > Save after the next successful sign-in on this PC.
@@ -134,7 +142,7 @@ Add an **unchecked, per-connection checkbox** to both **Add connection** and the
 5. Save a newly entered password only when that same attempt reaches Connected. Discard pending values on failure, cancellation, timeout or replacement. Report a save failure separately from the VPN connection result.
 6. Offer **Forget saved password**. Remove the old credential when the user disables saving, deletes the profile, switches authentication method or changes account identity. Keep secrets out of logs, exports, session files and UI snapshots.
 
-Implementation references include the [prompt parser](src-tauri/src/desktop.rs#L412), [Windows credential structure and persistence](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw) and [CredReadW](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credreadw).
+Implementation references include the [prompt parser](../src-tauri/src/desktop.rs#L412), [Windows credential structure and persistence](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw) and [CredReadW](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credreadw).
 
 ### System tray and connection controls
 
@@ -145,7 +153,7 @@ Implementation references include the [prompt parser](src-tauri/src/desktop.rs#L
 - Add optional connection groups for a customer or environment. Show individual successes, conflicts and pending sign-ins when connecting a group. Respect the single full-tunnel limit and SAML callback-port ownership.
 - Support bounded retries for transient failures. Pause for failed credentials, MFA or certificate review. A user-initiated disconnect cancels retries.
 
-Tauri 2 provides native tray events and menus through the `tray-icon` feature. A small owned React window can host the richer dashboard. Reuse the controller’s session state and the existing English and Spanish localization flow. [Tauri system tray](https://v2.tauri.app/learn/system-tray/) · [Desktop setup](src-tauri/src/desktop.rs#L1972) · [UI translations](src/i18n.ts)
+Tauri 2 provides native tray events and menus through the `tray-icon` feature. A small owned React window can host the richer dashboard. Reuse the controller’s session state and the existing English and Spanish localization flow. [Tauri system tray](https://v2.tauri.app/learn/system-tray/) · [Desktop setup](../src-tauri/src/desktop.rs#L1972) · [UI translations](../src/i18n.ts)
 
 ### Traffic graphs and connection health
 
@@ -171,17 +179,17 @@ Offer an optional in-memory list covering the last five minutes. Show the hostna
 | `172.30.0.18` | Terminal | Lab | Inspect the original IP and mapping |
 | `198.51.100.27` | Terminal | Direct | Route through an eligible VPN or keep direct |
 
-**Observation.** The current [learning collector](src-tauri/helpers/learn.py) sees selected private destinations entering a VPN in Learn mode. Direct Windows traffic needs a Windows-side observer. [GetExtendedTcpTable](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable) can supply TCP endpoints and process IDs. Correlate with recent DNS answers where reliable. A DNS lookup alone does not establish that an application connected. Short-lived TCP flows, UDP, encrypted DNS, shared hosting and cached answers limit attribution.
+**Observation.** The current [learning collector](../src-tauri/helpers/learn.py) sees selected private destinations entering a VPN in Learn mode. Direct Windows traffic needs a Windows-side observer. [GetExtendedTcpTable](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable) can supply TCP endpoints and process IDs. Correlate with recent DNS answers where reliable. A DNS lookup alone does not establish that an application connected. Short-lived TCP flows, UDP, encrypted DNS, shared hosting and cached answers limit attribution.
 
 **Routing.** Begin with temporary IPv4 `/32` rules for new connections, with **Undo** and an explicit **Save permanently** action. Preview which VPN can actually route the destination. Where supported, offer **Keep direct** and **Inspect route**. A public IP rule can affect several sites. Explain that scope before applying it. Exact per-domain or per-application routing requires additional traffic handling.
 
 **Collision example.** Office and Lab both contain `10.42.0.18`. Office owns the direct route and Lab has alias `172.30.0.18`. Choosing Lab should show the usable alias, a copy action and **Show mapping**. An existing Remote Desktop connection to the Office address stays on Office.
 
-**Implementation detail.** The current [edit_range](src-tauri/src/desktop.rs#L1195) action persists changes and can remove overlapping exclusions when pinning a range. Keep session-only choices separate from manual preferences. Use the planner and wait for route acknowledgements before displaying success. A route excluded from one VPN may still follow another VPN’s default.
+**Implementation detail.** The current [edit_range](../src-tauri/src/desktop.rs#L1195) action persists changes and can remove overlapping exclusions when pinning a range. Keep session-only choices separate from manual preferences. Use the planner and wait for route acknowledgements before displaying success. A route excluded from one VPN may still follow another VPN’s default.
 
 ### Network tree, topology and diagnostics
 
-Keep the existing [address map](src/AddressMap.tsx) for CIDR planning. Add a tree for finding a host and a topology view for tracing its path.
+Keep the existing [address map](../src/AddressMap.tsx) for CIDR planning. Add a tree for finding a host and a topology view for tracing its path.
 
 - Expand **Windows → VPN → subnet → observed host**. Selecting a host opens a detail pane with the original address, usable alias, conflict owner, DNS source and route origin.
 - Search by profile, hostname, IP, alias or tag. Support bookmarks, friendly host names and tags such as Production, Customer and Development.
