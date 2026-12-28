@@ -17,9 +17,7 @@ if ($Clean) {
         ForEach-Object { Write-Output "Removing $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Force }
     $incremental = Join-Path $PSScriptRoot 'src-tauri/target/debug/incremental'
     if (Test-Path -LiteralPath $incremental) { Write-Output 'Removing incremental cache'; Remove-Item -LiteralPath $incremental -Recurse -Force }
-    # dist/ is Vite output; the newest installer copy at its top level stays.
-    Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'dist') -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike 'VPNMosaic_*_x64-setup.exe' -and $_.Name -notlike 'VPNRelay_*_x64-setup.exe' } | Remove-Item -Recurse -Force
+    # dist/ keeps its newest installer.
     Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'dist') -Filter 'VPNMosaic_*_x64-setup.exe' -ErrorAction SilentlyContinue |
         Sort-Object { [version]($_.Name -replace '^VPNMosaic_([\d.]+)_.*$', '$1') } -Descending |
         Select-Object -Skip 1 | Remove-Item -Force
@@ -44,26 +42,29 @@ if (-not $cargo) {
     $env:Path = "$bin;$env:Path"
 }
 
-$npm = (Get-Command npm.cmd -CommandType Application | Select-Object -First 1).Source
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    if (-not (Test-Path -LiteralPath 'node_modules/.bin/tauri.cmd')) {
-        & $npm ci
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-    # Builds the NSIS installer and copies it to the top of dist/ (Vite empties dist/ on every build,
-    # so the copy is made afterwards).
+    # Builds the NSIS installer and copies it to dist/. The Tauri tool only packages the finished
+    # executable; the "installed" feature gives it the installed app's name and data folder.
     if ($Installer) {
-        & $npm run tauri build -- --debug --bundles nsis
+        $npm = (Get-Command npm.cmd -CommandType Application | Select-Object -First 1).Source
+        if (-not (Test-Path -LiteralPath 'node_modules/.bin/tauri.cmd')) {
+            & $npm ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        & cargo.exe build --locked --features installed --manifest-path src-tauri/Cargo.toml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $npm run bundle
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
         $setup = "src-tauri/target/debug/bundle/nsis/VPNMosaic_${version}_x64-setup.exe"
+        $null = New-Item -ItemType Directory -Path 'dist' -Force
         Copy-Item -LiteralPath $setup -Destination 'dist' -Force
         Write-Output "Installer: $(Resolve-Path -LiteralPath (Join-Path 'dist' (Split-Path -Leaf $setup)))"
         exit 0
     }
     if (-not $Test) {
-        & $npm run dev:workspace
+        & cargo.exe run --manifest-path src-tauri/Cargo.toml
         exit $LASTEXITCODE
     }
 
@@ -74,8 +75,6 @@ try {
         $null = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors)
         if ($errors) { throw "$($script.Name): $($errors[0].Message)" }
     }
-    & $npm run build
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & cargo.exe test --locked --manifest-path src-tauri/Cargo.toml --lib
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & wsl.exe --exec python3 -B -m unittest discover -s src-tauri/tests -v

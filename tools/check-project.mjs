@@ -26,10 +26,10 @@ for (const [path, value] of Object.entries(found)) {
 }
 
 // AGENTS.md names every source file, and no file that is gone.
-for (const path of files.filter((path) => /^(src|src-tauri\/(src|helpers|tests)|tools)\/.*\.(rs|tsx?|mjs|ps1|sh|py)$/.test(path))) {
+for (const path of files.filter((path) => /^(src-tauri\/(src|helpers|tests)|tools)\/.*\.(rs|css|mjs|ps1|sh|py)$/.test(path))) {
   if (!agents.includes(basename(path))) problems.push(`AGENTS.md does not mention ${path}.`);
 }
-for (const [, name] of agents.matchAll(/`([\w./-]+\.(?:rs|tsx?|mjs|ps1|sh|py))`/g)) {
+for (const [, name] of agents.matchAll(/`([\w./-]+\.(?:rs|css|tsx?|mjs|ps1|sh|py))`/g)) {
   if (!files.some((path) => path === name || path.endsWith(`/${name}`))) problems.push(`AGENTS.md mentions ${name}, which does not exist.`);
 }
 
@@ -39,12 +39,12 @@ for (const path of files.filter((path) => path.endsWith(".md"))) {
   }
 }
 
-const spanish = read("src/i18n.ts");
-for (const path of files.filter((path) => /^src\/.*\.tsx$/.test(path))) {
-  const text = read(path);
-  const strings = [...text.matchAll(/\bt\(\s*"((?:[^"\\]|\\.)*)"/g), ...text.matchAll(/\bcount\([^"()]*(?:\([^()]*\))?[^"()]*"([^"]+)",\s*"([^"]+)"/g)];
+const spanish = read("src-tauri/src/desktop/ui/spanish.rs");
+for (const path of files.filter((path) => /^src-tauri\/src\/desktop\/ui\/.*\.rs$/.test(path))) {
+  const text = read(path).split("#[cfg(test)]\nmod tests")[0];
+  const strings = [...text.matchAll(/\btf?\(\s*"((?:[^"\\]|\\.)*)"/g), ...text.matchAll(/\bcount\([^"()]*(?:\([^()]*\))?[^"()]*"([^"]+)",\s*"([^"]+)"/g)];
   for (const string of strings.flatMap((match) => match.slice(1))) {
-    if (!spanish.includes(`"${string}":`)) problems.push(`src/i18n.ts has no Spanish for "${string}" (${path}).`);
+    if (!spanish.includes(`("${string}", "`)) problems.push(`spanish.rs has no Spanish for "${string}" (${path}).`);
   }
 }
 

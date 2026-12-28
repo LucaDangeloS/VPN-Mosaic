@@ -15,18 +15,17 @@ There are two generations in this folder:
 | Generation | Files | Status |
 |---|---|---|
 | Legacy scripts | `dual_vpn.ps1`, `dual_vpn_dns.ps1`, `forti_tunnel.sh`, `forti_tunnel_dns.sh` | Still used. One OpenFortiVPN tunnel in the WSL root namespace (`vpnrelay0`), with locally configured routes and DNS. Keep these working. |
-| Desktop app | `src/`, `src-tauri/`, `tools/`, `dev.ps1` | Active development. Tauri 2 + React/TypeScript UI, Rust controller, PowerShell and bash helpers. Any number of managed VPNs (slots `vpn1` to `vpn250`), each in its own Linux network namespace (WSL 2 backend) or on its own Wintun adapter (Native Windows backend). |
+| Desktop app | `src-tauri/`, `tools/`, `dev.ps1` | Active development. One Rust program (native zgui interface and controller; no webview since 0.9) with PowerShell and bash helpers. Any number of managed VPNs (slots `vpn1` to `vpn250`), each in its own Linux network namespace (WSL 2 backend) or on its own Wintun adapter (Native Windows backend). |
 
 The managed app refuses to start while the standalone `vpnrelay0` link or a pre-0.3 relay link exists. Don't run both against the same gateway.
 
 ## Architecture (desktop app)
 
 ```
-React UI (src/main.tsx, Overview.tsx, Groups.tsx, AddressMap.tsx, Destinations.tsx, Events.tsx, Traffic.tsx, Tray.tsx,
-          Dialogs.tsx, cidr.ts, types.ts, i18n.ts)
-  └─ Tauri commands (src-tauri/src/desktop.rs): refresh, connect, disconnect, save_connection, save_dns, edit_range,
-     answer_prompt, session_log, learned, accept_suffixes, clean_leftovers, save_groups, ...
-     (main.rs and lib.rs only start it)
+Interface (src-tauri/src/desktop/ui/: mod.rs opens the windows, state.rs holds what they show; see "Interface")
+  └─ calls the controller directly (src-tauri/src/desktop.rs): refresh, connect, disconnect, save_connection, save_dns,
+     edit_range, answer_prompt, session_log, learned, accept_suffixes, clean_leftovers, save_groups, ...
+     (main.rs and lib.rs only start it; build.rs embeds the icon, version and manifest)
        ├─ planner.rs        CIDR collision planning + stable alias leases (pure logic, unit-tested)
        ├─ winroutes.rs      Windows route table + registry reads (IP Helper, no PowerShell)
        ├─ winnative.rs      Credential Manager, HKCU Run key, TCP connection table, single-instance mutex
@@ -50,10 +49,10 @@ Key facts:
   - `session.sh` (and `cleanup.sh`): namespace `vpnrelay-vpnN`, relay veth `vrN-host`, transit `/30` at offset `4·(N−1)` from `169.254.231.0` (WSL side `.1`, namespace side `.2`), policy table and rule priorities `21000 + 10·N` and `+1`.
   - `Profile::from_link` (WSL route ownership in the desktop inventory) and `chain.py`/`session.ps1` validation (`^vpn[1-9][0-9]{0,2}$`, ≤ 250).
   - Everything else iterates what exists: saved connections plus session folders (`session_folders_in`, `known_profiles`, `active_profiles`). The watcher lists `sessions/` once per pass. Nothing loops over all 250 slots except allocation.
-  Fresh installs start with no connections. For settings from 0.2, see the upgrade instructions in `docs/guide.md`. The connection swatch and its network ranges share a colour by slot (`toneOf`: eight tones, `--tone-0..7`, repeating).
+  Fresh installs start with no connections. For settings from 0.2, see the upgrade instructions in `docs/guide.md`. The connection swatch and its network ranges share a colour by slot (`tone` in `widgets.rs`: eight tones, `--tone-0..7`, repeating).
 - **Embedded helpers.** `desktop.rs` uses `include_str!` to embed every file in `src-tauri/helpers/`. On connect, it writes them to `<app_local_data>/sessions/<slot>/` together with `request.json` and `routes.tsv`. A changed helper takes effect only after a rebuild and a **reconnect**.
-- **Languages (en, es).** UI text is English in the source, looked up through `t()` in `src/i18n.ts`. `tr()` translates backend status and error messages sentence by sentence, so keep helper messages short and in whole sentences. Every new string needs a Spanish entry. Language = `preferences.language`, else the installer's choice (`HKCU\Software\VPNMosaic\Language`, written by `src-tauri/windows/hooks.nsh`; the NSIS installer shows a language selector. Its "Components" page is described under "Installer"), else the system. The native menu is rebuilt in that language. Saving preferences emits `preferences` and the main window reloads.
-- **Menu bar and preferences.** A native menu bar (`Menu`/`MenuItem` in `run()`) emits `menu` events. `about` opens a dialog in the main window. `settings` opens a separate owned window (label `settings`, URL `#settings`, `open_settings`/`close_settings`; listed in `capabilities/default.json`). `Settings.preferences` holds `defaultMode` (the watcher calls `set_mode` when a session goes starting → connected) and `learning` (off: no absorb, `learned_for` empty). The theme lives in `localStorage`. About displays `CARGO_PKG_VERSION`.
+- **Languages (en, es).** UI text is English in the source, looked up through `t()`, `tf()` (placeholders) and `count()` in `i18n.rs`; the Spanish is in `spanish.rs`. `tr()` translates backend status and error messages sentence by sentence, so keep helper messages short and in whole sentences. Every new string needs a Spanish entry. Language = `preferences.language`, else the installer's choice (`HKCU\Software\VPNMosaic\Language`, written by `src-tauri/windows/hooks.nsh`; the NSIS installer shows a language selector. Its "Components" page is described under "Installer"), else the system. Saving another language calls `Shell::apply_language`, which rebuilds every window (`store.epoch`).
+- **Preferences.** The rail's **Settings** opens a separate window owned by the main one (`Shell::open_settings`, `SettingsWindow`); **About** is a dialog. `Settings.preferences` holds `defaultMode` (the watcher calls `set_mode` when a session goes starting → connected), `learning` (off: no absorb, `learned_for` empty) and `theme` (empty follows Windows). `Settings.bookmarks` holds the saved destinations.
 - **No terminal windows.** The app is a GUI-subsystem binary in every build. `launch.ps1` and `session.ps1` run hidden, and the app itself spawns WSL with piped stdio. Relay threads append the output to `session.log` (the Log tab) and treat a trailing partial line ending in `:` as a prompt (`prompt_of`: secret when it mentions password/token/code/otp/passphrase/pin). The UI shows it as a form and `answer_prompt` writes the line to stdin. OpenFortiVPN reads passwords with `getchar()`, so pipes work. `session.sh` must never use `read -p` (tty only) or wait for Enter.
 - **File-based IPC between processes.** The session folder holds marker files: `status.txt` (`state\ndetail`, read by the UI), `stop`, `linux-stop`, `linux-ready.txt` (WSL next-hop IP), `linux-ending`, `linux-ended`, `dns-ready`, `saml-ready`, `saml-start`, `app-failed` (the app gave up; `session.ps1` ends with its text), `browser-url` (a sign-in page `openvpn.py` asks the app to open), `session.lock`, `detected.json`, `plan-ready`, and `plan-failed` for auto-detection, plus `windows-started`, `wsl-pid.txt`, `session.log`, and the live re-plan files below. `traffic.txt` (0.4) holds `EPOCHREALTIME rx tx` of the relay veth, rewritten once per second by `session.sh`. If you add a marker, also add it to the cleanup list in `Controller::connect`.
 - **Routing.** Each namespace has a veth to the WSL root (`169.254.231.0/30` for vpn1, `.4/30` for vpn2, and so on). The WSL root forwards traffic from Windows into the namespace. Inside the namespace, MASQUERADE goes out `vr-tunnel` (the PPP interface), and NETMAP maps alias → original. The namespace keeps a `/32` route to the Windows gateway via the veth. Without it, a full-tunnel VPN sends replies to Windows into the VPN. This bug has happened before.
@@ -70,7 +69,7 @@ Key facts:
   - `session.sh` `apply_mode` refuses unless `ip route get 1.1.1.1` in the namespace uses `vr-tunnel`. It then writes `split` to `tunnel-mode.txt` and `refused` to `linux-mode.txt`.
   - `session.ps1` adds the `/1` routes only after `linux-mode.txt` confirms full/learn. On `refused` it reports and resets the file to `split`.
 - **Namespace forwarding.** `session.sh` sets `net.ipv4.ip_forward=1` inside the namespace. New namespaces copy it from WSL's initial namespace, which may have it off (0 after a WSL restart). Without this, nothing passes from Windows to the VPN.
-- **Address map UI.** The rail has "All ranges" (view `map:`) and one entry per address block (`blocksOf`: 10/8, 172.16/12, 192.168/16, 100.64/10, public /8), and **DNS** (view `dns`). The **+ Add** button beside the Connections label is always shown; only when all 250 slots are used does its page ask to remove one first. Each ruler row can be kept, excluded, removed or re-aliased by origin through `edit_range`/`release_alias`, and ranges can be added per connection.
+- **Address map UI.** The rail has "All ranges" (`Page::Map`) and one entry per address block (`blocks_of`: 10/8, 172.16/12, 192.168/16, 100.64/10, public /8), and **DNS** (`Page::Dns`). The **+ Add** button beside the Connections label is always shown; only when all 250 slots are used does its page ask to remove one first. Each ruler row can be kept, excluded, removed or re-aliased by origin through `edit_range`/`release_alias`, and ranges can be added per connection.
 - **Tunnel modes (off, split, full, learn).** Switched at runtime through `tunnel-mode.txt`, written by `Controller::set_mode`, which allows only one full or learn VPN across both apps. Three helpers act on it:
   - `session.ps1` adds or removes `0.0.0.0/1` and `128.0.0.0/1` via WSL plus an NRPT `.` rule to the relay, then confirms in `windows-mode.txt` (`Session.mode`).
   - `session.sh` adds or removes policy routing: `iif <uplink>` → main with `suppress_prefixlength 0`, then table `21000 + 10·N` → the namespace. It runs `learn.py` (an AF_PACKET sniffer on `vr-uplink`, writing `learned-routes.json`) in learn mode, and confirms in `linux-mode.txt`.
@@ -104,25 +103,24 @@ Key facts:
   - A refused sign-in ends the session; no answer moves on to the next server; a lost tunnel ends the session (reconnection starts a new one).
   - The resolver's last line, `# OpenVPN ready <ip>`, tells `session.sh` which server answered.
 - **Reconnection** (`Reconnect` in `desktop.rs`; `ConnectionForm.autoReconnect`, default off). The watcher adds an entry when a session goes connected → failed without a `stop` file, and starts due entries one at a time through the normal `connect` (`preview: None`). Attempts back off by `RECONNECT_DELAYS`; an unreachable gateway only uses up `RECONNECT_CHECKS`. An attempt with a prompt, SAML or UAC is made once. A refused saved password or a certificate review pauses it with a notice. Never accept a certificate or repeat a dialog unattended. The mode is restored on connect. Entries live in memory only.
-- **Groups** (`Settings.groups`, `save_groups`, `Groups.tsx`). The queue is in `main.tsx`: it starts the next member when nothing is busy, starting, stopping or under review, and stops on a preflight error.
+- **Groups** (`Settings.groups`, `save_groups`, `groups.rs`). The queue is in `state.rs` (`next_member`): it starts the next member when nothing is busy, starting, stopping or under review, and stops on a preflight error.
 
 ## Environment
 
 - Windows 11 with WSL 2 in **NAT** networking mode (default distro Ubuntu). Use PowerShell 7 or Git Bash for development. The elevated helpers run under **Windows PowerShell 5.1** (`powershell.exe`), so keep them 5.1-compatible: no `??`, no ternary, no `&&`.
 - WSL needs `openfortivpn` (≥1.20 for SAML; 1.23.1 tested), `iproute2`, `iptables` with NETMAP, `python3`, `sudo`, and optionally `dnsutils`.
-- Toolchain: Node.js/npm, stable Rust MSVC (`~/.cargo/bin` may not be on PATH; `dev.ps1` adds it), VS C++ Build Tools, and WebView2.
+- Toolchain: stable Rust MSVC (`~/.cargo/bin` may not be on PATH; `dev.ps1` adds it) and VS C++ Build Tools. Node.js/npm only for the project checks and to package the installer.
 - Shell commands in this environment are proxied through `rtk` (see the user's global CLAUDE.md). Under it, `rg` may be missing and `grep` output is filtered. Use `rtk proxy <cmd>` or the Read tool for exact output.
 
 ## Commands
 
 | Task | Command |
 |---|---|
-| Run the dev app (separate settings, hot reload, no install) | `.\dev.ps1` (→ `npm run dev:workspace`, product "VPNMosaic Dev", id `local.vpnrelay.desktop.dev`) |
+| Run the dev app (separate settings, no install) | `.\dev.ps1` (→ `cargo run`; without the `installed` feature the app is "VPNMosaic Dev", id `local.vpnrelay.desktop.dev`) |
 | Full test suite | `.\dev.ps1 -Test` |
-| Workspace cleanup (keep newest installer; drop incremental cache, `dist` except its newest installer, `__pycache__`) | `.\dev.ps1 -Clean` (add `-Deep` for `cargo clean`, ~7 GB, full rebuild after) |
+| Workspace cleanup (keep newest installer; drop incremental cache and `__pycache__`) | `.\dev.ps1 -Clean` (add `-Deep` for `cargo clean`, ~7 GB, full rebuild after) |
 | Remove leftovers of crashed sessions in WSL (spares live ones) | `wsl.exe --user root --exec bash src-tauri/helpers/cleanup.sh` |
-| UI typecheck + build (`vite.config.ts`) | `npm run build` |
-| Rust unit tests (planner + desktop; `--no-default-features` would skip `desktop.rs` tests) | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` |
+| Rust unit tests (planner, controller and interface logic; `--no-default-features` would skip all but the planner's) | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` |
 | Plan a detection report against live route tables (read-only, Windows) | `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored` |
 | DNS relay unit tests (`test_dns.py`, `test_chain.py`) | `wsl.exe --exec python3 -B -m unittest discover -s src-tauri/tests -v` |
 | Project consistency (versions, this file, links, Spanish, LF) | `node tools/check-project.mjs` |
@@ -130,13 +128,13 @@ Key facts:
 | OpenVPN sign-in and failover with real peers (11 scenarios in parallel; needs `openvpn` and `python3-cryptography`) | `wsl.exe --user root --exec python3 -B tools/test-openvpn.py` |
 | Certificate pinning of OpenFortiVPN | `tools/test-gateway-pin.py` |
 | Live DNS diagnostic | `.\tools\Test-VpnRelayDns.ps1 -Name host.example [-Dev] [-Profile vpn2]` |
-| Test installer | `.\dev.ps1 -Installer`: builds `src-tauri/target/debug/bundle/nsis/VPNMosaic_<ver>_x64-setup.exe` and copies it to the top of `dist/`. |
+| Test installer | `.\dev.ps1 -Installer`: `cargo build --features installed`, then `tauri bundle` only packages it (`tauri.conf.json`; the program has no Tauri code, so its "bundle type" warning is expected). Makes `src-tauri/target/debug/bundle/nsis/VPNMosaic_<ver>_x64-setup.exe` and copies it to the top of `dist/`. |
 
 Before you report work as done, run `.\dev.ps1 -Test`. It also parse-checks the `.ps1` helpers. A stray `}` in `launch.ps1` was shipped once. For bash, run `wsl.exe --exec bash -n <file>`. Keep `.sh` and `.py` helpers **LF**-terminated.
 
 ## Versioning
 
-When you ship a new installer, bump the version in **all** of these: `package.json`, `package-lock.json` (top two entries), `src-tauri/Cargo.toml`, the `vpnmosaic` entry in `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. The last one sets the installer file name. Current version: **0.8.0**.
+When you ship a new installer, bump the version in **all** of these: `package.json`, `package-lock.json` (top two entries), `src-tauri/Cargo.toml`, the `vpnmosaic` entry in `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. The last one sets the installer file name. Current version: **0.9.0**.
 
 **After every successful installer build, copy the newly built installer to the top level of `dist/` and overwrite the existing installer for that version.** Verify that the copy in `dist/` matches the new build.
 
@@ -151,7 +149,7 @@ When you ship a new installer, bump the version in **all** of these: `package.js
 
 ## Adding a VPN type
 
-`ConnectionForm.kind` (`VpnKind` in `desktop.rs` and `types.ts`, lowercase, default `fortinet`) selects it; changing it needs a disconnect. A new type needs: the enum value and `vpnKinds` entry, its form fields and validation, a branch in `session.sh` that brings up `vr-tunnel` and leaves the rest of the pipeline alone (netns, veth, NETMAP, DNS, detection), prompts over the same stdin pipe, optional packages in `hooks.nsh`, and server verification at least as strict as the current ones.
+`ConnectionForm.kind` (`VpnKind` in `desktop.rs`, lowercase, default `fortinet`) selects it; changing it needs a disconnect. A new type needs: the enum value and an entry in `KINDS` (`widgets.rs`), its form fields and validation, a branch in `session.sh` that brings up `vr-tunnel` and leaves the rest of the pipeline alone (netns, veth, NETMAP, DNS, detection), prompts over the same stdin pipe, optional packages in `hooks.nsh`, and server verification at least as strict as the current ones.
 
 ## Roadmap and open items
 
@@ -166,9 +164,26 @@ Not done: overlap translation, DNS chain and Learn mode on native Windows; DTLS;
 ## Passwords, tray, traffic and destinations (reasoning in `docs/investigation.md`)
 
 - **Saved passwords.** `ConnectionForm.rememberPassword` (default off; live-editable). `Connection.key` is a stable per-connection identity (generated in `run()` for older settings and in `save_connection` for new ones), so a reused slot never inherits a credential. `Account` = installation folder name + key + host + port + username; Credential Manager target `VPNMosaic/<installation>/<key>/<host>:<port>`, username stored as the credential's user and compared on read. `prompt_of` returns `PromptKind` (username/password/code/other); only `password` (account password; not new/confirm/old/expired) is autofilled, once per attempt (`Console.autofilled`). A typed password is held in `Console.candidate` and written by `commit_password` only on starting → connected. A failed autofilled attempt puts the slot in `autofill.1` so the next attempt asks. Notices (`Controller.notices`, `Session.notice`) report store failures separately. Credentials are deleted on: option off, SAML, host/port/username change, delete, **Forget saved password**. Never log or persist the secret elsewhere.
-- **Tray and startup.** Tauri `tray-icon` feature. `TrayIconBuilder::with_id("main")`; left click → `toggle_dashboard` (borderless `tray` window, `#tray` → `TrayWindow`, hides on blur); right click → menu rebuilt by `update_tray` when `tray_key` changes (checked once a second by the watcher). Tray menu ids start with `tray-` and go to `tray_menu_event`; `settings`/`about` still go to the main window as `menu`. Tray connect emits `open-profile` to the main window, which refreshes and runs the normal connect (plan + certificate review). Quit with active sessions emits `confirm-quit`; `quit(disconnect)` stops sessions (≤ 20 s) then exits. Preferences `startWithWindows` (HKCU Run value = product name, `"<exe>" --autostart`), `startMinimized` (main window is `visible: false` in config; shown in `setup` unless autostarted and minimized), `closeToTray` (main CloseRequested → hide; otherwise `app.exit(0)` because the hidden tray window would keep the app alive). One instance per installation: `winnative::first_instance`; a second launch writes `show-request` in the app data folder and exits, the watcher shows the main window.
-- **Traffic.** `session.sh` writes `traffic.txt` once per second with builtins only. The watcher feeds `Traffic::tick` every second for connected slots: rate = byte delta / WSL timestamp delta; counter decrease → new baseline (totals kept); no fresh sample for 4 s → gap (`None`) and `healthy: false`. 300 samples. `traffic` command → `TrafficView`.
+- **Tray and startup.** `tray.rs` (`tray-icon` crate). Left click → `Shell::toggle_dashboard` (borderless, always on top, no taskbar button, hides when it loses focus; the 300 ms guard stops the click that hid it from reopening it); right click → menu rebuilt by `tray::update` from `Controller::tray_view` when it changes (checked once a second by the watcher, which calls `Controller.listener` with a `Notice`). Connecting from the tray opens the main window and runs the normal connect (plan + certificate review). Quit with active sessions asks first; `finish_sessions` stops them (≤ 20 s) before the app exits. Preferences `startWithWindows` (HKCU Run value = product name, `"<exe>" --autostart`), `startMinimized` (both windows are created hidden; `start` shows the main one unless autostarted and minimized). One instance per installation: `winnative::first_instance`; a second launch writes `show-request` in the app data folder and exits, the watcher shows the main window.
+- **Traffic.** `session.sh` writes `traffic.txt` once per second with builtins only. The watcher feeds `Traffic::tick` every second for connected slots: rate = byte delta / WSL timestamp delta; counter decrease → new baseline (totals kept); no fresh sample for 4 s → gap (`None`) and `healthy: false`. 300 samples, drawn by `traffic.rs`.
 - **Recent destinations, inspector, Route via.** `observe_destinations` (every 2 s while connected, `preferences.recentDestinations`, default on) reads `winnative::tcp_flows` (established IPv4 TCP + PID → `process_name`), resolves each address with `Paths::path_of` (longest planned mapping of connected sessions, confirmed by the Windows route table's next hop being a session's WSL hop; the full/learn VPN otherwise) and names from `learned-dns.json`. In memory, 5 minutes, ≤ 300 rows. `inspect` resolves a name with the Windows resolver, reports via/original/rule/Windows route/DNS owner/equivalents (same host across overlapping VPNs, host bits preserved by `translate`)/candidates/pending ack. `route_via` keeps session-only rules in `Controller.session_rules`; `settings()` injects them into `Connection.session_networks/session_excluded` (`#[serde(skip)]`, never saved), `manual()`/`exclusions()` include them, `Origin::Session`. Rules are dropped when the session leaves connected; `save` converts them with `edit_range`.
+
+## Interface (`src-tauri/src/desktop/ui/`)
+
+Drawn by [zgui](https://github.com/zortax/zgui): components and signals like Leptos, CSS for style, the GPU for drawing. It is young, so the version is pinned to a commit in `Cargo.toml`; crates.io lacks calls used here. When you update it, look at every page in both themes.
+
+- `mod.rs`: `run`, `Shell` (opens, shows and hides the main, dashboard and Settings windows), the rail, and the Win32 calls zgui has no equivalent for. `state.rs`: `Store` (snapshot, sessions, traffic, page) refreshed by its poller, `Task` (busy and error), the connection flow and the group queue. A controller call goes through `store.run` (another thread) inside `store.perform` or `store.change`; only the UI thread touches signals, others use `post` in `mod.rs`.
+- Pages: `overview.rs`, `groups.rs`, `destinations.rs` (inspector, bookmarks, recent), `address_map.rs`, `events.rs`, `profile.rs` (a connection's tabs), `connection_form.rs`, `dialogs.rs` (confirmations, About, Settings, DNS), `tray.rs`. Shared: `widgets.rs`, `traffic.rs` (charts), `icons.rs` (Lucide outlines), `cidr.rs`, `i18n.rs`, `spanish.rs`.
+- `style.css` is the whole style; `light.css` and `dark.css` only hold colours, and `Root` installs the one in use.
+- **Graphics.** `run` asks for Vulkan first (`ZGUI_BACKENDS`), with DirectX 12 and OpenGL as fallbacks: DirectX 12 compiles its shaders for 4 to 6 s on every start, Vulkan starts in about 0.5 s.
+- **Traps in the pinned version.**
+  - In `view!`, a component or element without children that is followed by `{…}` takes it as its children: give it an empty `{}`.
+  - Nothing posted with `Ui::post` runs while every window is hidden or minimized (it waits for a repaint Windows never sends), so the tray would stop answering. `post` also wakes the window (`native::wake`), and `Store::poll` does it while `Store::run` waits for an answer.
+  - An endless CSS animation keeps most of a core busy: use none.
+  - Sizes in `rem` change after a window is minimized and restored: use `px`.
+  - A canvas inside a closure that runs again panics: wrap it in `Kept` (`traffic.rs`).
+  - No `:has()`, SVG paint properties or `prefers-reduced-motion`.
+- To try it without a VPN, start the program with `LOCALAPPDATA` set to an empty folder; settings and session folders are read from there.
 
 ## Native backend and helper service
 
@@ -184,7 +199,7 @@ Not done: overlap translation, DNS chain and Learn mode on native Windows; DTLS;
 ## Prompts and expired passwords
 
 - `prompt_of` masks passwords only (and classifies the prompt, see 0.4 features). One-time codes (token, code, OTP, two-factor) are shown as typed, by user request.
-- OpenFortiVPN (and OpenConnect) cannot renew an expired FortiGate password, and the exchange is not public. `open_portal` opens `https://host:port/remote/login` in an incognito `portal-<id>` window instead. That window is not in any capability, so the remote page has no IPC. Never reimplement the renewal without a captured real exchange.
+- OpenFortiVPN (and OpenConnect) cannot renew an expired FortiGate password, and the exchange is not public. `open_portal` opens `https://host:port/remote/login` in the default browser instead. Never reimplement the renewal without a captured real exchange.
 - **Keep alive** (`ConnectionForm.keepAlive`, off by default): for gateways that drop idle sessions. `session.sh` sends one ping into the tunnel every 300 s, independent of traffic. The target is the VPN's first DNS server, else the base address of a route on `vr-tunnel`, else 1.1.1.1. `VPNRELAY_KEEPALIVE_SECONDS` overrides the interval for tests only. It can be toggled while connected: `save_connection` writes `keep-alive.txt` (0/1), which `session.sh` follows.
 
 ## DNS chain (0.2.0)
@@ -205,5 +220,5 @@ Names no VPN domain rule covers, while no VPN is in full or learn mode:
   - `dns.py` treats those names as owned on port 53, so they are learned like suffix names. That feeds **Seen on this VPN**, where the user can save the domain as a suffix permanently.
   - `session.ps1` `Sync-FoundRule` (every 2 s) keeps an exact-name NRPT rule `VPNMosaic <slot> found` pointing at the slot's relay, with no system fallback, then runs `Clear-DnsClientCache`. Names under the slot's suffixes or held by another rule are skipped. The rule is removed at disconnect, and cleanup removes it like any `VPNMosaic <slot>` rule. `chain-names.txt` is cleared at each connect.
   - The native backend has no chain: internal domains outside the gateway's suffixes must be added as domains.
-- `Preferences.dnsOrder` holds the order and the toggles. `dns_levels(connections)` lists each saved connection once (removed ones dropped), and new ones come last, enabled. `Controller::save` and `connect` write `dns-chain.json`. The order is set on the main window's **DNS** page (rail, under Network; view `dns`), saved on each change by `save_dns_order` without a reload. `save_preferences` (Settings window) keeps the stored order.
+- `Preferences.dnsOrder` holds the order and the toggles. `dns_levels(connections)` lists each saved connection once (removed ones dropped), and new ones come last, enabled. `Controller::save` and `connect` write `dns-chain.json`. The order is set on the main window's **DNS** page, saved on each change by `save_dns_order`. `save_preferences` (Settings window) keeps the stored order.
 - Not covered: sessions of the other installation (dev vs installed) don't see each other's full mode, and IPv6 DNS servers are ignored.

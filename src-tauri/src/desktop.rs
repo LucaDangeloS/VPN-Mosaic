@@ -10,11 +10,14 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
-use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, State,
-};
+
+mod ui;
+pub use ui::run;
+
+/// The installer build is the real app. Every other build is "VPNMosaic Dev", with its own data
+/// folder, so running the workspace never touches the installed copy's settings or sessions.
+const PRODUCT: &str = if cfg!(feature = "installed") { "VPNMosaic" } else { "VPNMosaic Dev" };
+const IDENTIFIER: &str = if cfg!(feature = "installed") { "local.vpnrelay.desktop" } else { "local.vpnrelay.desktop.dev" };
 
 const LAUNCH: &str = include_str!("../helpers/launch.ps1");
 const WINDOWS: &str = include_str!("../helpers/session.ps1");
@@ -38,10 +41,19 @@ struct Settings {
     connections: Vec<Connection>,
     preferences: Preferences,
     groups: Vec<Group>,
+    bookmarks: Vec<Bookmark>,
+}
+
+/// A destination saved by the user, looked up again each time.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+struct Bookmark {
+    query: String,
+    label: String,
+    tags: String,
 }
 
 /// Connections started together from the Groups page, one after another.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 struct Group {
     name: String,
     members: Vec<Profile>,
@@ -78,6 +90,8 @@ struct Preferences {
     learning: bool,
     /// UI language (en, es); empty follows the installer's choice, then the system.
     language: String,
+    /// light or dark; empty follows Windows.
+    theme: String,
     /// The VPNs asked, in this order, for names the system DNS cannot answer (chain.py).
     dns_order: Vec<DnsLevel>,
     /// Registered in the per-user Run key (winnative::startup).
@@ -93,7 +107,7 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            default_mode: "split".into(), learning: true, language: String::new(), dns_order: Vec::new(),
+            default_mode: "split".into(), learning: true, language: String::new(), theme: String::new(), dns_order: Vec::new(),
             start_with_windows: false, start_minimized: false, close_to_tray: false, recent_destinations: true,
         }
     }
@@ -127,7 +141,7 @@ impl Preferences {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct ConnectionForm {
     /// VPN type; changing it needs a disconnect.
     #[serde(default)]
@@ -177,21 +191,18 @@ impl ConnectionForm {
     }
 }
 
-#[tauri::command]
-async fn import_openvpn(state: AppState<'_>) -> Result<Option<crate::openvpn::Imported>> {
-    blocking(state, |_| {
-        // The picker returns just the path. Private material never enters the webview.
-        let output = quiet("powershell.exe").args(["-NoProfile", "-STA", "-Command", r#"
-            Add-Type -AssemblyName System.Windows.Forms
-            $picker = New-Object System.Windows.Forms.OpenFileDialog
-            $picker.Filter = 'OpenVPN (*.ovpn)|*.ovpn'
-            [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-            if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.FileName) }
-        "#]).output().map_err(|_| "Could not open the file picker.")?;
-        if !output.status.success() { return Err("Could not open the file picker.".into()); }
-        let path = String::from_utf8(output.stdout).map_err(|_| "Choose a local .ovpn file.")?;
-        if path.is_empty() { Ok(None) } else { crate::openvpn::import(path).map(Some) }
-    }).await
+fn import_openvpn() -> Result<Option<crate::openvpn::Imported>> {
+    // The picker returns just the path. Private material never enters the interface.
+    let output = quiet("powershell.exe").args(["-NoProfile", "-STA", "-Command", r#"
+        Add-Type -AssemblyName System.Windows.Forms
+        $picker = New-Object System.Windows.Forms.OpenFileDialog
+        $picker.Filter = 'OpenVPN (*.ovpn)|*.ovpn'
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.FileName) }
+    "#]).output().map_err(|_| "Could not open the file picker.")?;
+    if !output.status.success() { return Err("Could not open the file picker.".into()); }
+    let path = String::from_utf8(output.stdout).map_err(|_| "Choose a local .ovpn file.")?;
+    if path.is_empty() { Ok(None) } else { crate::openvpn::import(path).map(Some) }
 }
 
 fn enabled() -> bool {
@@ -415,7 +426,7 @@ impl Connection {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 struct DnsSettings {
     suffixes: Vec<String>,
     servers: Vec<Ipv4Addr>,
@@ -486,7 +497,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq)]
 struct DnsPlan {
     #[serde(flatten)]
     config: DnsSettings,
@@ -510,8 +521,7 @@ struct LinuxRoute {
 
 /// A question the VPN asks while signing in (password, one-time code, username), shown in the app
 /// instead of a terminal. The answer goes straight to the process: it is never stored.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Prompt {
     text: String,
     secret: bool,
@@ -520,8 +530,7 @@ struct Prompt {
 
 /// What a prompt asks for. Only `Password` (the account password) may be answered from
 /// Credential Manager; `secret` alone also covers PINs and passphrases.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PromptKind {
     Username,
     Password,
@@ -555,8 +564,7 @@ fn prompt_of(line: &str) -> Option<Prompt> {
     Some(Prompt { text: line.trim_end_matches(':').trim().to_owned(), secret, kind })
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Session {
     profile: Profile,
     state: String,
@@ -571,8 +579,7 @@ struct Session {
     reconnect: Option<ReconnectView>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct ReconnectView {
     /// The attempt running now, or the next one.
     attempt: u32,
@@ -636,23 +643,20 @@ impl Reconnect {
 const MODES: [&str; 4] = ["off", "split", "full", "learn"];
 
 /// An automatically learned range, with the traffic and hosts behind it.
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, PartialEq, Clone)]
 struct LearnedNetwork {
     cidr: String,
     hits: u64,
     hosts: Vec<String>,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, PartialEq, Clone)]
 struct LearnedSuffix {
     suffix: String,
     names: Vec<String>,
 }
 
-#[derive(Debug, Default, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, PartialEq, Clone)]
 struct Learned {
     networks: Vec<LearnedNetwork>,
     suffixes: Vec<LearnedSuffix>,
@@ -679,8 +683,7 @@ fn suffix_suggestions(names: &BTreeMap<String, Vec<String>>, known_suffixes: &[S
     }).collect()
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct ProfileView {
     id: Profile,
     name: String,
@@ -702,25 +705,21 @@ struct ProfileView {
     session_excluded: Vec<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct MappingView {
-    #[serde(flatten)]
     mapping: Mapping,
     origin: Origin,
 }
 
 /// A route already in the Windows or WSL table, for the address map.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct RouteView {
     cidr: String,
     source: String,
     owner: Option<Profile>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
     profiles: Vec<ProfileView>,
     mappings: Vec<MappingView>,
@@ -850,8 +849,7 @@ impl Traffic {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct TrafficView {
     profile: Profile,
     /// Oldest first, one per second: [down, up] bytes/s, or null for a gap.
@@ -867,8 +865,7 @@ struct TrafficView {
 }
 
 /// One destination Windows connected to recently, with the path it takes now.
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Recent {
     address: String,
     port: u16,
@@ -880,6 +877,14 @@ struct Recent {
     original: Option<String>,
     /// Unix milliseconds.
     last_seen: u64,
+}
+
+/// What the watcher thread tells the UI.
+enum Notice {
+    /// A second launch asks this instance to show its window.
+    ShowMain,
+    /// A connection, its state or the language changed: rebuild the tray menu and tooltip.
+    Tray,
 }
 
 struct Controller {
@@ -901,10 +906,11 @@ struct Controller {
     reconnects: Mutex<HashMap<Profile, Reconnect>>,
     recent: Mutex<Vec<Recent>>,
     hidden_recent: Mutex<HashSet<String>>,
-    app: OnceLock<tauri::AppHandle>,
+    /// Set by the UI: takes what the watcher thread wants it to do.
+    listener: OnceLock<Box<dyn Fn(Notice) + Send + Sync>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Certificate {
     fingerprint: String,
@@ -935,14 +941,12 @@ impl PendingCertificate {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Review {
     certificate: Certificate,
     previous_fingerprint: Option<String>,
 }
 
-type AppState<'a> = State<'a, Arc<Controller>>;
 type Result<T> = std::result::Result<T, String>;
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -1003,7 +1007,7 @@ impl Controller {
             root, transaction: Mutex::new(()), pending: Mutex::new(None), consoles: Mutex::new(HashMap::new()),
             last_routes: Mutex::new(Vec::new()), wsl_state: Mutex::new(None), autofill: Mutex::default(),
             notices: Mutex::default(), traffic: Mutex::default(), session_rules: Mutex::default(), reconnects: Mutex::default(), recent: Mutex::default(),
-            hidden_recent: Mutex::default(), app: OnceLock::new(),
+            hidden_recent: Mutex::default(), listener: OnceLock::new(),
         }
     }
 
@@ -2152,10 +2156,7 @@ impl Controller {
             std::thread::sleep(Duration::from_millis(150));
             // A second launch asks this instance to show itself (see run()).
             if fs::remove_file(self.root.join("show-request")).is_ok() {
-                if let Some(app) = self.app.get() {
-                    let app = app.clone();
-                    let _ = app.clone().run_on_main_thread(move || show_main(&app));
-                }
+                self.tell(Notice::ShowMain);
             }
             let due = last_housekeeping.is_none_or(|last| last.elapsed() >= Duration::from_secs(300));
             let check = last_check.elapsed() >= Duration::from_secs(2);
@@ -2278,10 +2279,7 @@ impl Controller {
                 }
                 if let Some(key) = self.tray_key().filter(|key| *key != tray_key) {
                     tray_key = key;
-                    if let Some(app) = self.app.get() {
-                        let controller = Arc::clone(&self);
-                        let _ = app.run_on_main_thread(move || controller.update_tray());
-                    }
+                    self.tell(Notice::Tray);
                 }
                 if let Ok(mut traffic) = self.traffic.lock() {
                     traffic.retain(|profile, _| connected.contains(profile));
@@ -2397,8 +2395,7 @@ impl Paths {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Equivalent {
     profile: Profile,
     /// Where Windows reaches this host through that VPN.
@@ -2407,8 +2404,7 @@ struct Equivalent {
     connected: bool,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     profile: Profile,
     /// The VPN routes this address: it carries everything, or a range it routes contains it.
@@ -2416,8 +2412,7 @@ struct Candidate {
 }
 
 /// "Where does this destination go?"
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Inspection {
     query: String,
     address: String,
@@ -2750,9 +2745,14 @@ impl Controller {
         Ok(())
     }
 
+    fn tell(&self, notice: Notice) {
+        if let Some(listener) = self.listener.get() {
+            listener(notice);
+        }
+    }
+
     /// Everything the tray menu and tooltip show; the tray is rebuilt only when it changes.
     fn tray_key(&self) -> Option<String> {
-        self.app.get()?;
         let settings = self.settings().ok()?;
         let mut key = settings.preferences.language.clone();
         for connection in &settings.connections {
@@ -2766,70 +2766,37 @@ impl Controller {
         Some(key)
     }
 
-    fn update_tray(&self) {
-        let Some(app) = self.app.get() else { return };
-        let Some(tray) = app.tray_by_id("main") else { return };
+    /// The tooltip and the connection items of the tray menu.
+    fn tray_view(&self) -> TrayView {
         let settings = self.settings().unwrap_or_default();
-        let spanish = ui_language(&settings.preferences.language) == "es";
-        let text = |en: &'static str, es: &'static str| if spanish { es } else { en };
         let mut counts = [0usize; 4]; // online, connecting, needs input, failed
-        let mut items: Vec<(String, String, bool)> = Vec::new();
+        let mut items = Vec::new();
         for connection in &settings.connections {
             let session = self.session(connection.id);
-            let name = &connection.form.name;
-            let (id, label) = if session.prompt.is_some() {
+            let action = if session.prompt.is_some() {
                 counts[2] += 1;
-                (format!("tray-open:{}", connection.id), format!("{} {name}…", text("Answer", "Responder a")))
+                TrayAction::Answer
             } else {
                 match session.state.as_str() {
                     state if session.reconnect.is_some() && !ACTIVE.contains(&state) => {
                         counts[1] += 1;
-                        (format!("tray-disconnect:{}", connection.id), format!("{} {name}", text("Stop reconnecting", "Dejar de reconectar")))
+                        TrayAction::StopReconnecting
                     }
                     "connected" | "starting" | "stopping" => {
                         counts[if session.state == "connected" { 0 } else { 1 }] += 1;
-                        (format!("tray-disconnect:{}", connection.id), format!("{} {name}", text("Disconnect", "Desconectar")))
+                        TrayAction::Disconnect
                     }
                     state => {
                         if state == "failed" {
                             counts[3] += 1;
                         }
-                        (format!("tray-connect:{}", connection.id), format!("{} {name}", text("Connect", "Conectar")))
+                        TrayAction::Connect
                     }
                 }
             };
-            items.push((id, label, session.state != "stopping"));
+            items.push(TrayItem { profile: connection.id, name: connection.form.name.clone(), action, enabled: session.state != "stopping" });
         }
-        let mut parts = vec![app.package_info().name.clone()];
-        for (count, en, es) in [(counts[0], "online", "conectadas"), (counts[1], "connecting", "conectando"),
-            (counts[2], "needs input", "requieren respuesta"), (counts[3], "failed", "con error")] {
-            if count > 0 {
-                parts.push(format!("{count} {}", text(en, es)));
-            }
-        }
-        if parts.len() == 1 {
-            parts.push(text("offline", "desconectada").to_owned());
-        }
-        let _ = tray.set_tooltip(Some(parts.join(" · ")));
-        let build = || -> tauri::Result<Menu<tauri::Wry>> {
-            let menu = Menu::new(app)?;
-            menu.append(&MenuItem::with_id(app, "tray-show", text("Open VPNMosaic", "Abrir VPNMosaic"), true, None::<&str>)?)?;
-            if !items.is_empty() {
-                menu.append(&PredefinedMenuItem::separator(app)?)?;
-                for (id, label, enabled) in &items {
-                    menu.append(&MenuItem::with_id(app, id, label, *enabled, None::<&str>)?)?;
-                }
-            }
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            menu.append(&MenuItem::with_id(app, "tray-disconnect-all", text("Disconnect all", "Desconectar todas"),
-                counts[0] + counts[1] + counts[2] > 0, None::<&str>)?)?;
-            menu.append(&MenuItem::with_id(app, "settings", text("Settings", "Configuración"), true, None::<&str>)?)?;
-            menu.append(&MenuItem::with_id(app, "tray-quit", text("Quit VPNMosaic", "Salir de VPNMosaic"), true, None::<&str>)?)?;
-            Ok(menu)
-        };
-        if let Ok(menu) = build() {
-            let _ = tray.set_menu(Some(menu));
-        }
+        TrayView { counts, items }
     }
 
     fn disconnect_all(&self) {
@@ -2842,7 +2809,6 @@ impl Controller {
     }
 }
 
-/// The UI language: the saved choice, else the installer's, else English (as the menu bar).
 /// The Native Windows backend is installed: wintun.dll ships next to VPNMosaic.
 fn native_available() -> bool {
     #[cfg(windows)]
@@ -2927,6 +2893,28 @@ fn run_elevated(arguments: &str) -> Result<()> {
         return Err("Windows elevation was cancelled or failed.".into());
     }
     Ok(())
+}
+
+/// What a tray menu item does for its connection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TrayAction {
+    Answer,
+    StopReconnecting,
+    Disconnect,
+    Connect,
+}
+
+struct TrayItem {
+    profile: Profile,
+    name: String,
+    action: TrayAction,
+    enabled: bool,
+}
+
+struct TrayView {
+    /// Online, connecting, needing input and failed.
+    counts: [usize; 4],
+    items: Vec<TrayItem>,
 }
 
 impl Controller {
@@ -3145,8 +3133,7 @@ impl Controller {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 struct Backends {
     /// Chosen in the installer (WSL 2 components set up).
     wsl: bool,
@@ -3158,7 +3145,6 @@ struct Backends {
     preferred: Backend,
 }
 
-#[tauri::command]
 fn backends() -> Backends {
     #[cfg(windows)]
     let chosen = installation_value("Backends");
@@ -3174,98 +3160,20 @@ fn backends() -> Backends {
     Backends { wsl, native, helper, preferred }
 }
 
-fn ui_language(saved: &str) -> String {
-    if saved.is_empty() { installer_language().unwrap_or_default() } else { saved.to_owned() }
-}
-
-/// Brings the main window back from the tray.
-fn show_main(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
-}
-
-/// The tray dashboard: a small borderless window above the notification area, hidden when it
-/// loses focus. Created on the first click.
-fn toggle_dashboard(app: &tauri::AppHandle, anchor: tauri::PhysicalPosition<f64>) {
-    const WIDTH: f64 = 408.0;
-    const HEIGHT: f64 = 560.0;
-    static HIDDEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
-    let window = match app.get_webview_window("tray") {
-        Some(window) => {
-            if window.is_visible().unwrap_or(false) {
-                let _ = window.hide();
-                return;
-            }
-            // The click that took focus away already hid it: this click must not reopen it.
-            if HIDDEN_AT.lock().ok().and_then(|at| *at).is_some_and(|at| at.elapsed() < Duration::from_millis(300)) {
-                return;
-            }
-            window
-        }
-        None => {
-            let Ok(window) = tauri::WebviewWindowBuilder::new(app, "tray", tauri::WebviewUrl::App("index.html#tray".into()))
-                .title(app.package_info().name.clone())
-                .inner_size(WIDTH, HEIGHT)
-                .resizable(false)
-                .decorations(false)
-                .skip_taskbar(true)
-                .always_on_top(true)
-                .visible(false)
-                .build() else { return };
-            let hidden = window.clone();
-            window.on_window_event(move |event| {
-                if let tauri::WindowEvent::Focused(false) = event {
-                    let _ = hidden.hide();
-                    if let Ok(mut at) = HIDDEN_AT.lock() {
-                        *at = Some(Instant::now());
-                    }
-                }
-            });
-            window
-        }
-    };
-    // Above the click, inside the work area of the monitor it happened on.
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let (width, height) = (WIDTH * scale, HEIGHT * scale);
-    let mut x = anchor.x - width / 2.0;
-    let mut y = anchor.y - height - 12.0 * scale;
-    if let Ok(Some(monitor)) = app.monitor_from_point(anchor.x, anchor.y) {
-        let area = monitor.work_area();
-        let scale = monitor.scale_factor();
-        let width = (WIDTH * scale).min(f64::from(area.size.width) - 16.0);
-        let height = (HEIGHT * scale).min(f64::from(area.size.height) - 16.0);
-        let _ = window.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
-        let (left, top) = (f64::from(area.position.x), f64::from(area.position.y));
-        let (right, bottom) = (left + f64::from(area.size.width), top + f64::from(area.size.height));
-        x = (anchor.x - width / 2.0).clamp(left + 8.0, (right - width - 8.0).max(left));
-        y = anchor.y - height - 12.0 * scale;
-        if y < top {
-            y = anchor.y + 12.0 * scale; // taskbar at the top
-        }
-        y = y.clamp(top + 8.0, (bottom - height - 8.0).max(top + 8.0));
-    }
-    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
-    let _ = window.show();
-    let _ = window.set_focus();
-}
-
 /// The Run key value: the app's product name, so the dev build has its own entry.
-fn apply_startup(app: &tauri::AppHandle, enabled: bool) -> Result<()> {
+fn apply_startup(enabled: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        let name = app.package_info().name.clone();
+        let name = PRODUCT;
         use crate::winnative::startup;
         if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let command = format!("\"{}\" --autostart", exe.display());
-            if startup::get(&name).as_deref() != Some(command.as_str()) {
-                startup::set(&name, &command)?;
+            if startup::get(name).as_deref() != Some(command.as_str()) {
+                startup::set(name, &command)?;
             }
         } else {
-            startup::clear(&name)?;
+            startup::clear(name)?;
         }
         // Retire only a Run value written by the old build of this same edition.
         let legacy = name.replacen("VPNMosaic", "VPNRelay", 1);
@@ -3276,7 +3184,7 @@ fn apply_startup(app: &tauri::AppHandle, enabled: bool) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, enabled);
+        let _ = enabled;
         Err("Starting with the system is available on Windows.".into())
     }
 }
@@ -3380,116 +3288,81 @@ fn domain_suffix(value: &str) -> bool {
     })
 }
 
-async fn blocking<T: Send + 'static>(
-    state: AppState<'_>,
-    operation: impl FnOnce(Arc<Controller>) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let controller = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || operation(controller))
-        .await.map_err(|error| error.to_string())?
+fn sessions(controller: &Controller) -> Vec<Session> {
+    let settings = controller.settings().unwrap_or_default();
+    controller.known_profiles(&settings).into_iter().map(|profile| controller.session(profile)).collect()
 }
 
-#[tauri::command]
-async fn refresh(state: AppState<'_>) -> Result<Snapshot> {
-    blocking(state, |controller| controller.snapshot()).await
+fn connect(controller: &Controller, profile: Profile, preview: Vec<Mapping>, approval: Option<String>) -> Result<Option<Review>> {
+    controller.cancel_reconnect(profile);
+    controller.connect(profile, Some(preview), approval)
 }
 
-#[tauri::command]
-fn sessions(state: AppState<'_>) -> Vec<Session> {
-    let settings = state.settings().unwrap_or_default();
-    state.known_profiles(&settings).into_iter().map(|profile| state.session(profile)).collect()
+fn save_groups(controller: &Controller, groups: Vec<Group>) -> Result<()> {
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    let mut settings = controller.settings()?;
+    settings.groups = checked_groups(groups, &settings.connections)?;
+    controller.save(&settings)
 }
 
-#[tauri::command]
-async fn connect(state: AppState<'_>, profile: Profile, preview: Vec<Mapping>, approval: Option<String>) -> Result<Option<Review>> {
-    blocking(state, move |controller| {
-        controller.cancel_reconnect(profile);
-        controller.connect(profile, Some(preview), approval)
-    }).await
-}
-
-#[tauri::command]
-async fn save_groups(state: AppState<'_>, groups: Vec<Group>) -> Result<()> {
-    blocking(state, move |controller| {
-        let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
-        let mut settings = controller.settings()?;
-        settings.groups = checked_groups(groups, &settings.connections)?;
-        controller.save(&settings)
-    }).await
-}
-
-#[tauri::command]
-async fn set_tunnel_mode(state: AppState<'_>, profile: Profile, mode: String) -> Result<()> {
-    blocking(state, move |controller| controller.set_mode(profile, &mode)).await
-}
-
-#[tauri::command]
-async fn learned(state: AppState<'_>, profile: Profile) -> Result<Learned> {
-    blocking(state, move |controller| controller.learned(profile)).await
-}
-
-#[tauri::command]
-async fn accept_suffixes(state: AppState<'_>, profile: Profile, suffixes: Vec<String>) -> Result<()> {
-    blocking(state, move |controller| controller.accept_suffixes(profile, suffixes)).await
-}
-
-#[tauri::command]
-async fn edit_range(state: AppState<'_>, profile: Profile, action: String, cidr: String) -> Result<()> {
-    blocking(state, move |controller| controller.edit_range(profile, &action, &cidr)).await
-}
-
-#[tauri::command]
-fn preferences(state: AppState<'_>) -> Result<Preferences> {
-    let settings = state.settings()?;
+fn preferences(controller: &Controller) -> Result<Preferences> {
+    let settings = controller.settings()?;
     let mut preferences = settings.preferences;
     preferences.dns_order = preferences.dns_levels(&settings.connections);
     Ok(preferences)
 }
 
-#[tauri::command]
-async fn save_preferences(app: tauri::AppHandle, state: AppState<'_>, preferences: Preferences) -> Result<()> {
+fn save_preferences(controller: &Controller, preferences: Preferences) -> Result<()> {
     if !matches!(preferences.default_mode.as_str(), "split" | "full" | "learn") {
         return Err("Choose split, full or learn.".into());
     }
     if !matches!(preferences.language.as_str(), "" | "en" | "es") {
         return Err("Unknown language.".into());
     }
-    let previous = state.settings()?.preferences;
+    let previous = controller.settings()?.preferences;
     if previous.start_with_windows != preferences.start_with_windows || preferences.start_with_windows {
-        apply_startup(&app, preferences.start_with_windows)?;
+        apply_startup(preferences.start_with_windows)?;
     }
     if !preferences.recent_destinations {
-        if let Ok(mut recent) = state.recent.lock() {
+        if let Ok(mut recent) = controller.recent.lock() {
             recent.clear();
         }
     }
-    let language = {
-        let _lock = state.transaction.lock().map_err(|e| e.to_string())?;
-        let mut settings = state.settings()?;
-        let changed = settings.preferences.language != preferences.language;
-        // The DNS order is edited on the main window's DNS page (save_dns_order), not here.
-        let dns_order = std::mem::take(&mut settings.preferences.dns_order);
-        settings.preferences = Preferences { dns_order, ..preferences };
-        state.save(&settings)?;
-        changed.then(|| settings.preferences.language.clone())
-    };
-    if let Some(language) = language {
-        app.set_menu(menu_bar(&app, &language).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        if let Some(window) = app.get_webview_window("settings") {
-            let _ = window.remove_menu();
-        }
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    let mut settings = controller.settings()?;
+    // The DNS order (the DNS page) and the theme (applied when picked) are saved on their own.
+    let dns_order = std::mem::take(&mut settings.preferences.dns_order);
+    let theme = std::mem::take(&mut settings.preferences.theme);
+    settings.preferences = Preferences { dns_order, theme, ..preferences };
+    controller.save(&settings)
+}
+
+/// Light, dark, or empty to follow Windows.
+fn save_theme(controller: &Controller, theme: &str) -> Result<()> {
+    if !matches!(theme, "" | "light" | "dark") {
+        return Err("Unknown theme.".into());
     }
-    app.emit("preferences", ()).map_err(|e| e.to_string())
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    let mut settings = controller.settings()?;
+    settings.preferences.theme = theme.to_owned();
+    controller.save(&settings)
+}
+
+/// Named destinations of the Destinations page.
+fn save_bookmarks(controller: &Controller, bookmarks: Vec<Bookmark>) -> Result<()> {
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    let mut settings = controller.settings()?;
+    settings.bookmarks = bookmarks;
+    controller.save(&settings)
 }
 
 /// The DNS chain order, edited from the main window's DNS page: saved alone, without reloading the UI.
-#[tauri::command]
-async fn save_dns_order(state: AppState<'_>, order: Vec<DnsLevel>) -> Result<()> {
-    let _lock = state.transaction.lock().map_err(|e| e.to_string())?;
-    let mut settings = state.settings()?;
+fn save_dns_order(controller: &Controller, order: Vec<DnsLevel>) -> Result<()> {
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    let mut settings = controller.settings()?;
     settings.preferences.dns_order = order;
     settings.preferences.dns_order = settings.preferences.dns_levels(&settings.connections);
-    state.save(&settings)
+    controller.save(&settings)
 }
 
 #[cfg(windows)]
@@ -3500,7 +3373,6 @@ fn installation_value(name: &str) -> Option<String> {
 }
 
 /// The language picked in the installer (HKCU\Software\VPNMosaic, written by the NSIS hook).
-#[tauri::command]
 fn installer_language() -> Option<String> {
     #[cfg(windows)]
     {
@@ -3510,222 +3382,53 @@ fn installer_language() -> Option<String> {
     None
 }
 
-fn menu_bar(app: &tauri::AppHandle, language: &str) -> tauri::Result<Menu<tauri::Wry>> {
-    let language = if language.is_empty() { installer_language().unwrap_or_default() } else { language.to_owned() };
-    let (settings, about) = if language == "es" { ("&Configuración", "&Acerca de") } else { ("&Settings", "&About") };
-    Menu::with_items(app, &[
-        &MenuItem::with_id(app, "settings", settings, true, None::<&str>)?,
-        &MenuItem::with_id(app, "about", about, true, None::<&str>)?,
-    ])
-}
-
-/// Settings open in their own small window, owned by the main one, painted in the UI's theme
-/// colour so it never flashes white. Async: creating a window from a sync command deadlocks on Windows.
-#[tauri::command]
-async fn open_settings(app: tauri::AppHandle, dark: bool, title: String) -> Result<()> {
-    if let Some(window) = app.get_webview_window("settings") {
-        let _ = window.unminimize();
-        return window.set_focus().map_err(|e| e.to_string());
-    }
-    let main = app.get_webview_window("main").ok_or("The main window is missing.")?;
-    let color = if dark { tauri::window::Color(0x1a, 0x1b, 0x1e, 255) } else { tauri::window::Color(0xf7, 0xf6, 0xf1, 255) };
-    let window = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html#settings".into()))
-        .title(title)
-        .inner_size(440.0, 660.0)
-        .resizable(false)
-        .minimizable(false)
-        .maximizable(false)
-        .background_color(color)
-        .parent(&main).map_err(|e| e.to_string())?
-        .center()
-        .build().map_err(|e| e.to_string())?;
-    let _ = window.remove_menu();
-    Ok(())
-}
-
-/// The gateway's own web login, where FortiGate renews expired passwords. OpenFortiVPN cannot.
-/// It is a remote page in its own window: no app capabilities apply to it.
-#[tauri::command]
-async fn open_portal(app: tauri::AppHandle, state: AppState<'_>, profile: Profile, title: String) -> Result<()> {
-    let form = blocking(state, move |controller| {
-        controller.settings()?.connections.into_iter().find(|connection| connection.id == profile)
-            .map(|connection| connection.form).ok_or_else(|| "This connection is not saved.".to_string())
-    }).await?;
-    let url: tauri::Url = format!("https://{}:{}/remote/login", form.host, form.port).parse().map_err(|_| "The gateway address is not valid.".to_string())?;
-    let label = format!("portal-{}", profile.id());
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.close();
-    }
-    let window = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
-        .title(format!("{title} · {}", form.name))
-        .inner_size(520.0, 640.0)
-        .incognito(true)
-        .center()
-        .build().map_err(|e| e.to_string())?;
-    let _ = window.remove_menu();
-    Ok(())
-}
-
-#[tauri::command]
-async fn close_settings(app: tauri::AppHandle) -> Result<()> {
-    match app.get_webview_window("settings") {
-        Some(window) => window.close().map_err(|e| e.to_string()),
-        None => Ok(()),
-    }
-}
-
-#[derive(Serialize)]
-struct About {
-    version: &'static str,
-}
-
-#[tauri::command]
-fn about() -> About {
-    About { version: env!("CARGO_PKG_VERSION") }
-}
-
-#[tauri::command]
-fn traffic(state: AppState<'_>) -> Vec<TrafficView> {
-    state.traffic_views()
-}
-
-#[tauri::command]
-fn recent_destinations(state: AppState<'_>) -> Vec<Recent> {
-    state.recent_destinations()
-}
-
 /// Hides one recent destination (address), or clears the list (None).
-#[tauri::command]
-fn hide_destination(state: AppState<'_>, address: Option<String>) -> Result<()> {
+fn hide_destination(controller: &Controller, address: Option<String>) -> Result<()> {
     match address {
-        Some(address) => { state.hidden_recent.lock().map_err(|e| e.to_string())?.insert(address); }
+        Some(address) => { controller.hidden_recent.lock().map_err(|e| e.to_string())?.insert(address); }
         None => {
-            state.recent.lock().map_err(|e| e.to_string())?.clear();
-            state.hidden_recent.lock().map_err(|e| e.to_string())?.clear();
+            controller.recent.lock().map_err(|e| e.to_string())?.clear();
+            controller.hidden_recent.lock().map_err(|e| e.to_string())?.clear();
         }
     }
     Ok(())
 }
 
-#[tauri::command]
-async fn bookmark_address(state: AppState<'_>, query: String) -> Result<Ipv4Addr> {
-    blocking(state, move |_| Controller::resolve_destination(&query).map(|(_, address, _)| address)).await
+fn bookmark_address(query: String) -> Result<Ipv4Addr> {
+    Controller::resolve_destination(&query).map(|(_, address, _)| address)
 }
 
 /// One Windows route snapshot for the whole list, without planning each bookmark.
-#[tauri::command]
-async fn bookmark_paths(state: AppState<'_>, addresses: Vec<Ipv4Addr>) -> Result<HashMap<Ipv4Addr, Option<Profile>>> {
-    blocking(state, move |controller| {
-        let paths = controller.paths();
-        Ok(addresses.into_iter().map(|ip| (ip, paths.path_of(ip).0)).collect())
-    }).await
+fn bookmark_paths(controller: &Controller, addresses: Vec<Ipv4Addr>) -> Result<HashMap<Ipv4Addr, Option<Profile>>> {
+    let paths = controller.paths();
+    Ok(addresses.into_iter().map(|ip| (ip, paths.path_of(ip).0)).collect())
 }
 
-#[tauri::command]
-async fn inspect_destination(state: AppState<'_>, query: String) -> Result<Inspection> {
-    blocking(state, move |controller| controller.inspect(&query)).await
+/// The gateway's own web login, where FortiGate renews expired passwords. OpenFortiVPN cannot.
+fn open_portal(controller: &Controller, profile: Profile) -> Result<()> {
+    let form = controller.settings()?.connections.into_iter().find(|connection| connection.id == profile)
+        .map(|connection| connection.form).ok_or("This connection is not saved.")?;
+    open_browser(&format!("https://{}:{}/remote/login", form.host, form.port))
 }
 
-#[tauri::command]
-async fn route_via(app: tauri::AppHandle, state: AppState<'_>, profile: Profile, address: String, action: String) -> Result<()> {
-    blocking(state, move |controller| controller.route_via(profile, &address, &action)).await?;
-    let _ = app.emit("route-changed", ());
-    Ok(())
-}
-
-#[tauri::command]
-async fn forget_password(state: AppState<'_>, profile: Profile) -> Result<()> {
-    blocking(state, move |controller| controller.forget_password(profile)).await
-}
-
-/// The tray dashboard's list: names and session states, without a route inventory.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OverviewRow {
-    profile: Profile,
-    name: String,
-    kind: VpnKind,
-    session: Session,
-}
-
-#[tauri::command]
-fn overview(state: AppState<'_>) -> Result<Vec<OverviewRow>> {
-    let settings = state.settings()?;
-    Ok(settings.connections.iter().map(|connection| OverviewRow {
-        profile: connection.id, name: connection.form.name.clone(), kind: connection.form.kind, session: state.session(connection.id),
-    }).collect())
-}
-
-/// From the tray: open the main window on a connection, and start connecting it there (the
-/// main window runs the plan check and the certificate review).
-#[tauri::command]
-async fn show_profile(app: tauri::AppHandle, profile: Option<Profile>, connect: bool) -> Result<()> {
-    if let Some(window) = app.get_webview_window("tray") {
-        let _ = window.hide();
-    }
-    show_main(&app);
-    if let Some(profile) = profile {
-        app.emit_to("main", "open-profile", serde_json::json!({ "profile": profile, "connect": connect })).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// Quits the app; with disconnect, ends every session first (up to 20 s).
-#[tauri::command]
-async fn quit(app: tauri::AppHandle, state: AppState<'_>, disconnect: bool) -> Result<()> {
-    if disconnect {
-        blocking(state, |controller| {
-            controller.disconnect_all();
-            let started = Instant::now();
-            while !controller.active_profiles().is_empty() && started.elapsed() < Duration::from_secs(20) {
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            Ok(())
-        }).await?;
-    }
-    app.exit(0);
-    Ok(())
-}
-
-#[tauri::command]
-async fn hide_dashboard(app: tauri::AppHandle) -> Result<()> {
-    match app.get_webview_window("tray") {
-        Some(window) => window.hide().map_err(|e| e.to_string()),
-        None => Ok(()),
+/// Ends every session and waits for them, up to 20 seconds, before the app quits.
+fn finish_sessions(controller: &Controller) {
+    controller.disconnect_all();
+    let started = Instant::now();
+    while !controller.active_profiles().is_empty() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-#[tauri::command]
-fn disconnect_all(state: AppState<'_>) {
-    state.disconnect_all();
-}
-
-#[tauri::command]
-fn answer_prompt(state: AppState<'_>, profile: Profile, value: String) -> Result<()> {
-    state.answer(profile, &value)
-}
-
-#[tauri::command]
-fn session_log(state: AppState<'_>, profile: Profile) -> String {
-    state.session_log(profile)
-}
-
-#[tauri::command]
-async fn clean_leftovers(state: AppState<'_>) -> Result<()> {
-    blocking(state, |controller| controller.clean_leftovers()).await
-}
-
-#[tauri::command]
-fn disconnect(state: AppState<'_>, profile: Profile) -> Result<()> {
-    let session = state.session(profile);
+fn disconnect(controller: &Controller, profile: Profile) -> Result<()> {
+    let session = controller.session(profile);
     if session.reconnect.is_none() && !ACTIVE.contains(&session.state.as_str()) {
         return Err("This profile has no managed session to disconnect.".into());
     }
-    state.stop(profile)
+    controller.stop(profile)
 }
 
-#[tauri::command]
-async fn save_connection(state: AppState<'_>, profile: Option<Profile>, mut connection: ConnectionForm) -> Result<()> {
+fn save_connection(controller: &Controller, profile: Option<Profile>, mut connection: ConnectionForm) -> Result<()> {
     connection.name = connection.name.trim().to_owned();
     connection.host = connection.host.trim().to_ascii_lowercase();
     connection.host = connection.host.strip_prefix("https://").unwrap_or(&connection.host)
@@ -3770,85 +3473,83 @@ async fn save_connection(state: AppState<'_>, profile: Option<Profile>, mut conn
         excluded.push(cidr);
     }
     connection.excluded = excluded.iter().map(ToString::to_string).collect();
-    blocking(state, move |controller| {
-        if let Some(id) = profile {
-            // The settings it was reconnecting with are changing.
-            if !ACTIVE.contains(&controller.session(id).state.as_str()) {
-                controller.cancel_reconnect(id);
-            }
+    if let Some(id) = profile {
+        // The settings it was reconnecting with are changing.
+        if !ACTIVE.contains(&controller.session(id).state.as_str()) {
+            controller.cancel_reconnect(id);
         }
-        let live = {
-            let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
-            let mut settings = controller.settings()?;
-            let id = match profile {
-                Some(id) => id,
-                // The lowest free slot: no saved connection and no session still running in it.
-                None => Profile::all().find(|id| !settings.connections.iter().any(|item| item.id == *id)
-                    && !ACTIVE.contains(&controller.session(*id).state.as_str()))
-                    .ok_or("No connection slot is free. Remove a connection to add another.")?,
-            };
-            let state = controller.session(id).state;
-            if matches!(state.as_str(), "starting" | "connected" | "stopping") {
-                // While connected, only the live-editable fields may change; the session follows them.
-                let saved = settings.connections.iter_mut().find(|item| item.id == id)
-                    .ok_or("This connection no longer exists.")?;
-                if state != "connected" || !only_live_fields_differ(&saved.form, &connection) {
-                    return Err("Disconnect to change the gateway, sign-in or detection.".into());
-                }
-                let keep_alive = connection.keep_alive;
-                let routes_changed = saved.form.networks != connection.networks || saved.form.excluded != connection.excluded;
-                let stop_saving = saved.form.remember_password && !connection.remember_password;
-                let old = Account::of(&controller.installation(), saved).and_then(|account| account.target());
-                saved.form = connection;
-                controller.save(&settings)?;
-                if let Some(target) = old.filter(|_| stop_saving) {
-                    credential_delete(&target)?;
-                }
-                fs::write(controller.location(id).join("keep-alive.txt"), if keep_alive { "1" } else { "0" })
-                    .map_err(|e| e.to_string())?;
-                routes_changed.then_some(id)
-            } else {
-                let mut forget = None;
-                if let Some(saved) = settings.connections.iter_mut().find(|item| item.id == id) {
-                    if saved.form.host != connection.host || saved.form.port != connection.port
-                        || saved.form.kind != connection.kind || saved.form.ovpn != connection.ovpn {
-                        saved.trusted_fingerprint = None;
-                        saved.detected = Detected::default();
-                        saved.observed.clear();
-                        settings.leases.retain(|lease| lease.profile != id);
-                    }
-                    // A saved password belongs to one account: a changed gateway, username or
-                    // sign-in method, or saving turned off, removes it.
-                    let installation = controller.installation();
-                    let old = Account::of(&installation, saved);
-                    if saved.form.kind != connection.kind || saved.form.ovpn != connection.ovpn {
-                        saved.key = new_key(id);
-                    }
-                    saved.form = connection;
-                    let new = Account::of(&installation, saved).filter(|_| saved.form.remember_password);
-                    if old.is_some() && old != new {
-                        forget = old.and_then(|account| account.target());
-                    }
-                } else {
-                    settings.leases.retain(|lease| lease.profile != id);
-                    settings.connections.push(Connection {
-                        id, form: connection, dns: DnsSettings::default(), trusted_fingerprint: None, detected: Detected::default(),
-                        observed: BTreeMap::new(), key: new_key(id), session_networks: Vec::new(), session_excluded: Vec::new(),
-                    });
-                }
-                controller.save(&settings)?;
-                if let Some(target) = forget {
-                    credential_delete(&target)?;
-                }
-                None
-            }
+    }
+    let live = {
+        let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+        let mut settings = controller.settings()?;
+        let id = match profile {
+            Some(id) => id,
+            // The lowest free slot: no saved connection and no session still running in it.
+            None => Profile::all().find(|id| !settings.connections.iter().any(|item| item.id == *id)
+                && !ACTIVE.contains(&controller.session(*id).state.as_str()))
+                .ok_or("No connection slot is free. Remove a connection to add another.")?,
         };
-        // Outside the transaction lock: adapt takes it.
-        if let Some(id) = live {
-            controller.adapt(id, true)?;
+        let state = controller.session(id).state;
+        if matches!(state.as_str(), "starting" | "connected" | "stopping") {
+            // While connected, only the live-editable fields may change; the session follows them.
+            let saved = settings.connections.iter_mut().find(|item| item.id == id)
+                .ok_or("This connection no longer exists.")?;
+            if state != "connected" || !only_live_fields_differ(&saved.form, &connection) {
+                return Err("Disconnect to change the gateway, sign-in or detection.".into());
+            }
+            let keep_alive = connection.keep_alive;
+            let routes_changed = saved.form.networks != connection.networks || saved.form.excluded != connection.excluded;
+            let stop_saving = saved.form.remember_password && !connection.remember_password;
+            let old = Account::of(&controller.installation(), saved).and_then(|account| account.target());
+            saved.form = connection;
+            controller.save(&settings)?;
+            if let Some(target) = old.filter(|_| stop_saving) {
+                credential_delete(&target)?;
+            }
+            fs::write(controller.location(id).join("keep-alive.txt"), if keep_alive { "1" } else { "0" })
+                .map_err(|e| e.to_string())?;
+            routes_changed.then_some(id)
+        } else {
+            let mut forget = None;
+            if let Some(saved) = settings.connections.iter_mut().find(|item| item.id == id) {
+                if saved.form.host != connection.host || saved.form.port != connection.port
+                    || saved.form.kind != connection.kind || saved.form.ovpn != connection.ovpn {
+                    saved.trusted_fingerprint = None;
+                    saved.detected = Detected::default();
+                    saved.observed.clear();
+                    settings.leases.retain(|lease| lease.profile != id);
+                }
+                // A saved password belongs to one account: a changed gateway, username or
+                // sign-in method, or saving turned off, removes it.
+                let installation = controller.installation();
+                let old = Account::of(&installation, saved);
+                if saved.form.kind != connection.kind || saved.form.ovpn != connection.ovpn {
+                    saved.key = new_key(id);
+                }
+                saved.form = connection;
+                let new = Account::of(&installation, saved).filter(|_| saved.form.remember_password);
+                if old.is_some() && old != new {
+                    forget = old.and_then(|account| account.target());
+                }
+            } else {
+                settings.leases.retain(|lease| lease.profile != id);
+                settings.connections.push(Connection {
+                    id, form: connection, dns: DnsSettings::default(), trusted_fingerprint: None, detected: Detected::default(),
+                    observed: BTreeMap::new(), key: new_key(id), session_networks: Vec::new(), session_excluded: Vec::new(),
+                });
+            }
+            controller.save(&settings)?;
+            if let Some(target) = forget {
+                credential_delete(&target)?;
+            }
+            None
         }
-        Ok(())
-    }).await
+    };
+    // Outside the transaction lock: adapt takes it.
+    if let Some(id) = live {
+        controller.adapt(id, true)?;
+    }
+    Ok(())
 }
 
 /// Keep alive and the always/never route overrides can change while connected; nothing else can.
@@ -3865,45 +3566,41 @@ fn only_live_fields_differ(saved: &ConnectionForm, wanted: &ConnectionForm) -> b
     fixed(saved) == fixed(wanted)
 }
 
-#[tauri::command]
-async fn delete_connection(state: AppState<'_>, profile: Profile) -> Result<()> {
-    blocking(state, move |controller| {
-        let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
-        if matches!(controller.session(profile).state.as_str(), "starting" | "connected" | "stopping") {
-            return Err("Disconnect this profile before removing it.".into());
+fn delete_connection(controller: &Controller, profile: Profile) -> Result<()> {
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    if matches!(controller.session(profile).state.as_str(), "starting" | "connected" | "stopping") {
+        return Err("Disconnect this profile before removing it.".into());
+    }
+    let mut settings = controller.settings()?;
+    let saved_password = settings.connections.iter().find(|connection| connection.id == profile)
+        .and_then(|connection| Account::of(&controller.installation(), connection)).and_then(|account| account.target());
+    settings.connections.retain(|connection| connection.id != profile);
+    settings.leases.retain(|lease| lease.profile != profile);
+    settings.preferences.dns_order.retain(|level| level.profile != profile);
+    for group in &mut settings.groups {
+        group.members.retain(|member| *member != profile);
+    }
+    controller.cancel_reconnect(profile);
+    controller.save(&settings)?;
+    if let Some(target) = saved_password {
+        credential_delete(&target)?;
+    }
+    if let Ok(mut autofill) = controller.autofill.lock() {
+        autofill.1.remove(&profile);
+    }
+    // The slot is reused by the next new connection: it must not inherit what this one
+    // learned, its last status or its log. Crash records (previous/, routes) stay for cleanup.
+    let folder = controller.location(profile);
+    for file in ["learned-routes.json", "learned-dns.json", "chain-names.txt", "detected.json", "unrouted.txt", "status.txt", "session.log", "traffic.txt"] {
+        match fs::remove_file(folder.join(file)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+            _ => (),
         }
-        let mut settings = controller.settings()?;
-        let saved_password = settings.connections.iter().find(|connection| connection.id == profile)
-            .and_then(|connection| Account::of(&controller.installation(), connection)).and_then(|account| account.target());
-        settings.connections.retain(|connection| connection.id != profile);
-        settings.leases.retain(|lease| lease.profile != profile);
-        settings.preferences.dns_order.retain(|level| level.profile != profile);
-        for group in &mut settings.groups {
-            group.members.retain(|member| *member != profile);
-        }
-        controller.cancel_reconnect(profile);
-        controller.save(&settings)?;
-        if let Some(target) = saved_password {
-            credential_delete(&target)?;
-        }
-        if let Ok(mut autofill) = controller.autofill.lock() {
-            autofill.1.remove(&profile);
-        }
-        // The slot is reused by the next new connection: it must not inherit what this one
-        // learned, its last status or its log. Crash records (previous/, routes) stay for cleanup.
-        let folder = controller.location(profile);
-        for file in ["learned-routes.json", "learned-dns.json", "chain-names.txt", "detected.json", "unrouted.txt", "status.txt", "session.log", "traffic.txt"] {
-            match fs::remove_file(folder.join(file)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
-                _ => (),
-            }
-        }
-        Ok(())
-    }).await
+    }
+    Ok(())
 }
 
-#[tauri::command]
-async fn save_dns(state: AppState<'_>, profile: Profile, suffixes: Vec<String>, servers: Vec<String>) -> Result<()> {
+fn save_dns(controller: &Controller, profile: Profile, suffixes: Vec<String>, servers: Vec<String>) -> Result<()> {
     let mut suffixes: Vec<_> = suffixes.into_iter().map(|value| value.trim().trim_matches('.').to_ascii_lowercase())
         .filter(|value| !value.is_empty()).collect();
     suffixes.sort();
@@ -3921,39 +3618,34 @@ async fn save_dns(state: AppState<'_>, profile: Profile, suffixes: Vec<String>, 
     if suffixes.len() > 12 || dns_servers.len() > 4 || suffixes.iter().any(|suffix| !domain_suffix(suffix)) {
         return Err("Use up to 12 full DNS suffixes and 4 IPv4 DNS servers.".into());
     }
-    blocking(state, move |controller| {
-        let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
-        if matches!(controller.session(profile).state.as_str(), "starting" | "connected" | "stopping") {
-            return Err("Disconnect this profile before changing DNS.".into());
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    if matches!(controller.session(profile).state.as_str(), "starting" | "connected" | "stopping") {
+        return Err("Disconnect this profile before changing DNS.".into());
+    }
+    let mut settings = controller.settings()?;
+    for connection in settings.connections.iter().filter(|connection| connection.id != profile) {
+        if let Some(shared) = suffixes.iter().find(|suffix| connection.dns.suffixes.contains(suffix)) {
+            return Err(format!("The {shared} suffix already belongs to {}.", connection.form.name));
         }
-        let mut settings = controller.settings()?;
-        for connection in settings.connections.iter().filter(|connection| connection.id != profile) {
-            if let Some(shared) = suffixes.iter().find(|suffix| connection.dns.suffixes.contains(suffix)) {
-                return Err(format!("The {shared} suffix already belongs to {}.", connection.form.name));
-            }
-        }
-        let connection = settings.connections.iter_mut().find(|connection| connection.id == profile)
-            .ok_or("Save this connection before configuring DNS.")?;
-        // With detection, either half can complement what the gateway pushes.
-        if !connection.form.auto_detect && suffixes.is_empty() != dns_servers.is_empty() {
-            return Err("Specify both DNS suffixes and servers, or clear both to disable split DNS.".into());
-        }
-        connection.dns = DnsSettings { suffixes, servers: dns_servers };
-        controller.save(&settings)
-    }).await
+    }
+    let connection = settings.connections.iter_mut().find(|connection| connection.id == profile)
+        .ok_or("Save this connection before configuring DNS.")?;
+    // With detection, either half can complement what the gateway pushes.
+    if !connection.form.auto_detect && suffixes.is_empty() != dns_servers.is_empty() {
+        return Err("Specify both DNS suffixes and servers, or clear both to disable split DNS.".into());
+    }
+    connection.dns = DnsSettings { suffixes, servers: dns_servers };
+    controller.save(&settings)
 }
 
-#[tauri::command]
-async fn release_alias(state: AppState<'_>, profile: Profile, original: String) -> Result<()> {
-    blocking(state, move |controller| {
-        let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
-        if matches!(controller.session(profile).state.as_str(), "starting" | "connected" | "stopping") {
-            return Err("Disconnect this profile before reassigning an alias.".into());
-        }
-        let mut settings = controller.settings()?;
-        settings.leases.retain(|lease| lease.profile != profile || lease.original != original);
-        controller.save(&settings)
-    }).await
+fn release_alias(controller: &Controller, profile: Profile, original: String) -> Result<()> {
+    let _lock = controller.transaction.lock().map_err(|e| e.to_string())?;
+    if matches!(controller.session(profile).state.as_str(), "starting" | "connected" | "stopping") {
+        return Err("Disconnect this profile before reassigning an alias.".into());
+    }
+    let mut settings = controller.settings()?;
+    settings.leases.retain(|lease| lease.profile != profile || lease.original != original);
+    controller.save(&settings)
 }
 
 /// A stable key for a new connection (see Connection::key). Not a secret: it only has to differ
@@ -3961,132 +3653,6 @@ async fn release_alias(state: AppState<'_>, profile: Profile, original: String) 
 fn new_key(profile: Profile) -> String {
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
     format!("{:x}-{:x}-{}", nanos, std::process::id(), profile.id())
-}
-
-/// Tray menu items (the menu bar's settings and about are handled by the main window).
-fn tray_menu_event(app: &tauri::AppHandle, id: &str) {
-    let Some(controller) = app.try_state::<Arc<Controller>>().map(|state| Arc::clone(state.inner())) else { return };
-    let profile = |prefix: &str| id.strip_prefix(prefix).and_then(|slot| slot.parse::<Profile>().ok());
-    if id == "tray-show" {
-        show_main(app);
-    } else if id == "tray-disconnect-all" {
-        controller.disconnect_all();
-    } else if id == "tray-quit" {
-        let active = controller.active_profiles().len();
-        if active == 0 {
-            app.exit(0);
-        } else {
-            // The main window asks whether to disconnect first.
-            show_main(app);
-            let _ = app.emit_to("main", "confirm-quit", active);
-        }
-    } else if let Some(slot) = profile("tray-disconnect:") {
-        let _ = controller.stop(slot);
-    } else if let Some(slot) = profile("tray-connect:") {
-        show_main(app);
-        let _ = app.emit_to("main", "open-profile", serde_json::json!({ "profile": slot, "connect": true }));
-    } else if let Some(slot) = profile("tray-open:") {
-        show_main(app);
-        let _ = app.emit_to("main", "open-profile", serde_json::json!({ "profile": slot, "connect": false }));
-    }
-}
-
-pub fn run() {
-    let context = tauri::generate_context!();
-    let identifier = context.config().identifier.clone();
-    // One app per installation: a second launch (Start menu, autostart) shows the running one,
-    // which may be hidden in the notification area, and exits.
-    #[cfg(windows)]
-    if !crate::winnative::first_instance(&format!("vpnrelay-{identifier}")) {
-        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-            let _ = fs::write(PathBuf::from(base).join(&identifier).join("show-request"), "");
-        }
-        return;
-    }
-    let _ = &identifier;
-    tauri::Builder::default()
-        .setup(|app| {
-            let root = app.path().app_local_data_dir()?;
-            fs::create_dir_all(&root)?;
-            let _ = fs::remove_file(root.join("show-request"));
-            let controller = Arc::new(Controller::new(root));
-            let _ = controller.app.set(app.handle().clone());
-            // Connections saved before 0.4 get their stable key (the saved-password identity).
-            if let Ok(mut settings) = controller.settings() {
-                let mut changed = false;
-                for connection in settings.connections.iter_mut().filter(|connection| connection.key.is_empty()) {
-                    connection.key = new_key(connection.id);
-                    changed = true;
-                }
-                if changed {
-                    let _ = controller.save(&settings);
-                }
-            }
-            let preferences = controller.settings().map(|settings| settings.preferences).unwrap_or_default();
-            if preferences.start_with_windows {
-                // The executable may have moved (reinstall to another folder).
-                let _ = apply_startup(app.handle(), true);
-            }
-            let watcher = Arc::clone(&controller);
-            std::thread::spawn(move || watcher.watch_detection());
-            app.manage(Arc::clone(&controller));
-            // A plain native menu bar, drawn by Windows. Its items open the UI's own dialogs.
-            app.set_menu(menu_bar(app.handle(), &preferences.language)?)?;
-            app.on_menu_event(|app, event| {
-                let id = event.id().0.as_str();
-                if id.starts_with("tray-") {
-                    tray_menu_event(app, id);
-                } else {
-                    if id == "settings" {
-                        show_main(app);
-                    }
-                    let _ = app.emit_to("main", "menu", id.to_owned());
-                }
-            });
-            // The notification area icon: left click opens the dashboard, right click the menu.
-            let mut tray = TrayIconBuilder::with_id("main").tooltip(app.package_info().name.clone()).show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, position, .. } = event {
-                        toggle_dashboard(tray.app_handle(), position);
-                    }
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.build(app)?;
-            controller.update_tray();
-            // Started with Windows and set to start minimized: stay in the notification area.
-            let autostart = std::env::args().any(|argument| argument == "--autostart");
-            if !(autostart && preferences.start_minimized) {
-                show_main(app.handle());
-            }
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if window.label() != "main" {
-                return;
-            }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                // Closing the window keeps VPNMosaic running in the notification area.
-                {
-                    // Sessions, prompts and the tray keep running; Quit is in the tray menu.
-                    api.prevent_close();
-                    let _ = window.hide();
-                    if let Some(settings) = app.get_webview_window("settings") {
-                        let _ = settings.close();
-                    }
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![refresh, sessions, connect, disconnect, save_connection, delete_connection, save_dns, release_alias,
-            set_tunnel_mode, learned, accept_suffixes, edit_range, answer_prompt, session_log, clean_leftovers, preferences,
-            save_preferences, about, open_settings, close_settings, installer_language, open_portal, save_dns_order, traffic,
-            recent_destinations, hide_destination, inspect_destination, bookmark_address, bookmark_paths,
-            route_via, forget_password, overview, show_profile, quit,
-            disconnect_all, hide_dashboard, backends, import_openvpn, save_groups])
-        .run(context)
-        .expect("VPNMosaic desktop could not start");
 }
 
 #[cfg(test)]
@@ -4272,7 +3838,7 @@ mod tests {
 
         let mut other = connection(vpn(2), &[], detected.clone(), true);
         other.dns = DnsSettings { suffixes: vec!["shared.example".into()], servers: vec!["10.1.1.1".parse().unwrap()] };
-        let settings = Settings { leases: Vec::new(), preferences: Preferences::default(), groups: Vec::new(), connections: vec![connection(vpn(1), &[], detected, true), other] };
+        let settings = Settings { leases: Vec::new(), preferences: Preferences::default(), groups: Vec::new(), bookmarks: Vec::new(), connections: vec![connection(vpn(1), &[], detected, true), other] };
         assert_eq!(settings.dns(vpn(1)).suffixes, ["corp.example"]);
 
         let no_servers = Detected { suffixes: vec!["corp.example".into()], ..Detected::default() };
@@ -4287,7 +3853,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let controller = Controller::new(root.path().into());
         let saved = connection(vpn(2), &[], Detected::default(), true);
-        controller.save(&Settings { leases: Vec::new(), connections: vec![saved.clone()], preferences: Preferences::default(), groups: Vec::new() }).unwrap();
+        controller.save(&Settings { leases: Vec::new(), connections: vec![saved.clone()], preferences: Preferences::default(), groups: Vec::new(), bookmarks: Vec::new() }).unwrap();
         let folder = controller.location(vpn(2));
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("status.txt"), "starting\n").unwrap();
@@ -4331,6 +3897,7 @@ mod tests {
             connections: vec![primary.clone(), secondary],
             preferences: Preferences::default(),
             groups: Vec::new(),
+            bookmarks: Vec::new(),
         };
         let routes = |id| settings.wanted(&[]).into_iter().filter(|(owner, _)| *owner == id)
             .map(|(_, cidr)| cidr.to_string()).collect::<Vec<_>>();
@@ -4579,7 +4146,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let controller = Controller::new(root.path().into());
         let saved = connection(vpn(2), &["10.9.0.0/16"], Detected::default(), true);
-        controller.save(&Settings { leases: Vec::new(), connections: vec![saved], preferences: Preferences::default(), groups: Vec::new() }).unwrap();
+        controller.save(&Settings { leases: Vec::new(), connections: vec![saved], preferences: Preferences::default(), groups: Vec::new(), bookmarks: Vec::new() }).unwrap();
         controller.session_rules.lock().unwrap().insert(vpn(2), (vec!["10.42.0.18/32".into()], vec!["10.9.9.9/32".into()]));
         let settings = controller.settings().unwrap();
         let routes: Vec<String> = settings.wanted(&[]).into_iter().map(|(_, cidr)| cidr.to_string()).collect();
@@ -4596,7 +4163,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let controller = Controller::new(root.path().into());
         let saved = connection(vpn(1), &["10.9.0.0/16"], Detected::default(), true);
-        controller.save(&Settings { leases: vec![], connections: vec![saved], preferences: Preferences::default(), groups: Vec::new() }).unwrap();
+        controller.save(&Settings { leases: vec![], connections: vec![saved], preferences: Preferences::default(), groups: Vec::new(), bookmarks: Vec::new() }).unwrap();
         let file = root.path().join("settings.json");
         let before = fs::read(&file).unwrap();
         let via = "10.42.0.18/32".to_string();

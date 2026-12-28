@@ -1,0 +1,42 @@
+/* Dark palette. One colour per connection slot (tone-0 to tone-7). */
+:root:root {
+  --paper: #101520;
+  --panel: #191f2e;
+  --sunk: #121926;
+  --ink: #edf2fb;
+  --ink-2: #acb9d1;
+  --rule: #303a50;
+  --rule-strong: #4a5870;
+  --signal: #aaa5ff;
+  --signal-ink: #181339;
+  --ok: #54deac;
+  --warn: #ffc673;
+  --danger: #ff8296;
+  --tone-0: #88aeff;
+  --tone-1: #4ddbbd;
+  --tone-2: #da9bff;
+  --tone-3: #f0a24a;
+  --tone-4: #f07aa8;
+  --tone-5: #5cc8e4;
+  --tone-6: #b8c95a;
+  --tone-7: #a39cff;
+  --system: #8290a9;
+  --upload: #41d9c2;
+  --download: #9c97ff;
+  --wash: color-mix(in srgb, var(--signal) 8%, var(--panel));
+  --zui-color-background: var(--paper);
+  --zui-color-foreground: var(--ink);
+  --zui-color-popover: var(--panel);
+  --zui-color-popover-foreground: var(--ink);
+  --zui-color-primary: var(--signal);
+  --zui-color-primary-foreground: var(--signal-ink);
+  --zui-color-accent: var(--wash);
+  --zui-color-accent-foreground: var(--ink);
+  --zui-color-muted-foreground: var(--ink-2);
+  --zui-color-border: var(--rule);
+  --zui-color-input: var(--rule-strong);
+  --zui-color-ring: var(--signal);
+  --zui-color-destructive: var(--danger);
+  --zui-type-family-sans: "Segoe UI Variable Text", "Segoe UI", sans-serif;
+  --zgui-ring: var(--signal);
+}

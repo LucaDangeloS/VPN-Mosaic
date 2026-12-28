@@ -4,7 +4,7 @@ Use several VPNs at the same time on Windows, even when their private networks o
 
 VPNMosaic is a desktop app for Fortinet SSL VPN and OpenVPN. Each connection runs in its own WSL 2 network namespace or on its own Windows adapter, so none of them takes over your network. When two VPNs use the same addresses, it gives one of them an alias range and shows you which address to use.
 
-![Overview with simulated traffic and three connected VPNs](docs/overview-0.6.png)
+![Overview with simulated traffic and three VPNs](docs/overview-0.9.png)
 
 ## Features
 
@@ -43,16 +43,16 @@ The [user guide](docs/guide.md) covers modes, DNS, OpenVPN profiles, saved passw
 
 ## Development
 
-You need Node.js, stable Rust (MSVC), Visual Studio C++ Build Tools and WebView2. The tests also need WSL 2 with the packages above, `iptables`, `python3` and `python3-cryptography`.
+You need stable Rust (MSVC) and Visual Studio C++ Build Tools. Node.js runs the project checks and packages the installer. The tests also need WSL 2 with the packages above, `iptables`, `python3` and `python3-cryptography`.
 
 ```powershell
-.\dev.ps1              # run the dev app with hot reload and separate settings
+.\dev.ps1              # build and run the dev app, with separate settings
 .\dev.ps1 -Test        # run every check and test
 .\dev.ps1 -Installer   # build the installer into dist/
 .\dev.ps1 -Clean       # remove caches and old installers (-Deep: also all build output)
 ```
 
-The app is built with Tauri 2: a React interface, a Rust controller, and PowerShell, Bash and Python helpers. [AGENTS.md](AGENTS.md) describes the architecture and the rules for changing it.
+The app is a Rust program: a native interface drawn with [zgui](https://github.com/zortax/zgui), a controller, and PowerShell, Bash and Python helpers. The first build compiles the interface libraries and takes about ten minutes. [AGENTS.md](AGENTS.md) describes the architecture and the rules for changing it.
 
 ## Status
 
@@ -60,4 +60,4 @@ VPNMosaic is in active development. The WSL backend is tested against simulated 
 
 ## License
 
-[MIT](LICENSE). You can use, change and redistribute VPNMosaic as long as you keep the copyright and license notice. The bundled Wintun driver has [its own license](src-tauri/vendor/wintun/LICENSE.txt).
+[MIT](LICENSE). You can use, change and redistribute VPNMosaic as long as you keep the copyright and license notice. The bundled Wintun driver has [its own license](src-tauri/vendor/wintun/LICENSE.txt), and zgui is under [Apache 2.0](src-tauri/vendor/zgui/LICENSE.txt).

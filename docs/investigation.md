@@ -130,7 +130,7 @@ The service samples sing-box connections, associates them with an exit and calcu
 
 ### Optional password storage
 
-Add an **unchecked, per-connection checkbox** to both **Add connection** and the existing VPN’s **Settings** tab. Both surfaces use the same [ConnectionForm](../src/main.tsx#L679). Show it for **Password + code** and hide it for **Browser (SAML)**.
+Add an **unchecked, per-connection checkbox** to both **Add connection** and the existing VPN’s **Settings** tab. Both surfaces use the same [ConnectionForm](../src-tauri/src/desktop/ui/connection_form.rs). Show it for **Password + code** and hide it for **Browser (SAML)**.
 
 > ☐ Remember password in Windows Credential Manager  
 > Save after the next successful sign-in on this PC.
@@ -153,7 +153,7 @@ Implementation references include the [prompt parser](../src-tauri/src/desktop.r
 - Add optional connection groups for a customer or environment. Show individual successes, conflicts and pending sign-ins when connecting a group. Respect the single full-tunnel limit and SAML callback-port ownership.
 - Support bounded retries for transient failures. Pause for failed credentials, MFA or certificate review. A user-initiated disconnect cancels retries.
 
-Tauri 2 provides native tray events and menus through the `tray-icon` feature. A small owned React window can host the richer dashboard. Reuse the controller’s session state and the existing English and Spanish localization flow. [Tauri system tray](https://v2.tauri.app/learn/system-tray/) · [Desktop setup](../src-tauri/src/desktop.rs#L1972) · [UI translations](../src/i18n.ts)
+Tauri 2 provides native tray events and menus through the `tray-icon` feature. A small owned React window can host the richer dashboard. Reuse the controller’s session state and the existing English and Spanish localization flow. [Tauri system tray](https://v2.tauri.app/learn/system-tray/) · [Desktop setup](../src-tauri/src/desktop.rs#L1972) · [UI translations](../src-tauri/src/desktop/ui/i18n.rs)
 
 ### Traffic graphs and connection health
 
@@ -189,7 +189,7 @@ Offer an optional in-memory list covering the last five minutes. Show the hostna
 
 ### Network tree, topology and diagnostics
 
-Keep the existing [address map](../src/AddressMap.tsx) for CIDR planning. Add a tree for finding a host and a topology view for tracing its path.
+Keep the existing [address map](../src-tauri/src/desktop/ui/address_map.rs) for CIDR planning. Add a tree for finding a host and a topology view for tracing its path.
 
 - Expand **Windows → VPN → subnet → observed host**. Selecting a host opens a detail pane with the original address, usable alias, conflict owner, DNS source and route origin.
 - Search by profile, hostname, IP, alias or tag. Support bookmarks, friendly host names and tags such as Production, Customer and Development.

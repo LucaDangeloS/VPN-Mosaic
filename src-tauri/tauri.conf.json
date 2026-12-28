@@ -1,31 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VPNMosaic",
-  "version": "0.8.0",
+  "mainBinaryName": "vpnmosaic",
+  "version": "0.9.0",
   "identifier": "local.vpnrelay.desktop",
-  "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
-  },
-  "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "VPNMosaic",
-        "width": 1120,
-        "height": 760,
-        "minWidth": 740,
-        "minHeight": 580,
-        "visible": false
-      }
-    ],
-    "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self'; style-src 'self'",
-      "devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
-    }
-  },
   "bundle": {
     "publisher": "VPNMosaic",
     "active": true,
@@ -44,13 +22,17 @@
         "displayLanguageSelector": true,
         "installerHooks": "./windows/hooks.nsh",
         "installMode": "both"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
       }
     },
     "resources": {
       "helpers/session.ps1": "helpers/session.ps1",
       "helpers/cleanup.ps1": "helpers/cleanup.ps1",
       "vendor/wintun/wintun.dll": "wintun.dll",
-      "vendor/wintun/LICENSE.txt": "wintun-LICENSE.txt"
+      "vendor/wintun/LICENSE.txt": "wintun-LICENSE.txt",
+      "vendor/zgui/LICENSE.txt": "zgui-LICENSE.txt"
     }
   }
 }

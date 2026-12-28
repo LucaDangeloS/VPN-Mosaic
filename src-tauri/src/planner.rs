@@ -21,6 +21,11 @@ impl Profile {
         (1..=Self::MAX).map(Self)
     }
 
+    /// 1 to `MAX`.
+    pub fn number(self) -> u16 {
+        self.0
+    }
+
     pub fn id(self) -> String {
         format!("vpn{}", self.0)
     }

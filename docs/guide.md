@@ -4,25 +4,27 @@ VPNMosaic manages Fortinet SSL VPN and OpenVPN connections on Windows. Each runs
 
 ## Develop without reinstalling
 
-Install Node.js, a current stable Rust MSVC toolchain, Visual Studio C++ Build Tools, and WebView2. In the default WSL distribution, install OpenFortiVPN, iproute2, iptables with NETMAP, Python 3, and sudo. See the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows).
+Install a current stable Rust MSVC toolchain, Visual Studio C++ Build Tools and Node.js (project checks and installer). In the default WSL distribution, install OpenFortiVPN, iproute2, iptables with NETMAP, Python 3, and sudo.
 
-Run `.\dev.ps1` from this folder to open **VPNMosaic Dev**. Frontend edits reload in the window, and Tauri rebuilds desktop code and embedded helpers when their sources change. Reconnect a dev-managed tunnel to try changes to its running helper.
+Run `.\dev.ps1` from this folder to open **VPNMosaic Dev**. The first build takes about ten minutes, later ones seconds. Quit the dev app from its tray menu and run the command again after a change. Reconnect a dev-managed tunnel to try changes to its running helper.
 
 The dev window uses separate settings, alias reservations, and session files. It can preview the live routing table while the installed app is connected. Disconnect installed sessions first if you want the dev app to open a live tunnel. WSL namespaces and the Windows routing and DNS policy tables are shared by both apps.
 
-Run `.\dev.ps1 -Test` to build the UI and test CIDR planning, DNS, and both managed tunnels without logging into either real VPN. It also runs a simulated browser SSO login, route and DNS auto-detection, and checks the browser callback. `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored` additionally plans a detection report against the live (read-only) route tables. It also runs real OpenVPN clients and servers, which need `openvpn` and `python3-cryptography` in WSL. The managed-tunnel tests run in disposable WSL namespaces and exercise traffic from a simulated Windows host, including replies after each tunnel takes over its default route.
+Run `.\dev.ps1 -Test` to test the interface's logic, CIDR planning, DNS, and both managed tunnels without logging into either real VPN. It also runs a simulated browser SSO login, route and DNS auto-detection, and checks the browser callback. `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored` additionally plans a detection report against the live (read-only) route tables. It also runs real OpenVPN clients and servers, which need `openvpn` and `python3-cryptography` in WSL. The managed-tunnel tests run in disposable WSL namespaces and exercise traffic from a simulated Windows host, including replies after each tunnel takes over its default route.
 
 To diagnose a name on the first saved connection, run `.\tools\Test-VpnRelayDns.ps1 -Name host.example` with the actual hostname. Add `-Dev` for dev-managed sessions or `-Profile vpn2` for the second connection slot (slots are numbered in the order connections were added; a removed connection frees its number). The check compares Windows DNS, the relay, and the configured VPN nameservers. The last check uses `dig` from the default WSL distro's `dnsutils` package.
 
-Build a Windows installer with `npm run tauri build` when you need to distribute a build.
+Build a Windows installer with `.\dev.ps1 -Installer` when you need to distribute a build.
 
-`.\dev.ps1 -Clean` frees disk space. It keeps the newest installer and removes older ones, along with the incremental build cache, `dist` and `__pycache__`. Add `-Deep` to also run `cargo clean`; the next build then takes several minutes.
+`.\dev.ps1 -Clean` frees disk space. It keeps the newest installer and removes older ones, along with the incremental build cache and `__pycache__`. Add `-Deep` to also run `cargo clean`; the next build then takes several minutes.
 
 The app cleans up after itself. If a VPN helper crashes or is killed, the session is marked as ended within a few seconds. Its WSL namespace, routes and firewall rules are removed. The next connection, which already asks for elevation, removes the Windows routes and DNS rules it left. A check also runs every 5 minutes. A session whose helper is still running is never touched.
 
 ## Install
 
-**Upgrading from VPNRelay** — Quit the old app from the tray before starting VPNMosaic. Windows lists them as separate products. If you uninstall VPNRelay, leave the option to delete application data unchecked. Both versions use the same local settings and bookmarks. VPNMosaic recognizes existing Credential Manager entries and saves new passwords under its own name.
+**Upgrading from VPNRelay** — Quit the old app from the tray before starting VPNMosaic. Windows lists them as separate products. If you uninstall VPNRelay, leave the option to delete application data unchecked. Both versions use the same local settings. VPNMosaic recognizes existing Credential Manager entries and saves new passwords under its own name.
+
+**Upgrading to 0.9** — Connections, groups, aliases, preferences and saved passwords carry over. Bookmarks and the theme do not: earlier versions kept them in the browser component the app no longer uses. Choose the theme again under **Settings** and add your bookmarks again.
 
 The installer asks:
 
@@ -89,7 +91,7 @@ The **Groups** page connects several VPNs one after another, in the order you ti
 
 ## Overview and Events
 
-![Overview with simulated traffic, one native VPN and two VPNs sharing the WSL 2 node](overview-0.6.png)
+![Overview with simulated traffic and three VPNs sharing the WSL 2 node](overview-0.9.png)
 
 With saved connections, VPNMosaic opens on **Overview**. Select **Combined traffic** or one online VPN, choose one or five minutes, then hover over the graph to read both rates. With the graph focused, use the arrow keys to step through samples or Home and End to jump to the oldest and newest samples. A gap means a measurement is missing.
 
@@ -123,7 +125,7 @@ Choose **Delete mapping** in the address map, the destination inspector, the tra
 
 **Recent destinations** lists, while a VPN is connected, the IPv4 TCP destinations Windows applications connected to in the last five minutes: name (when a VPN's DNS relay answered it), address, application, path and when it was last seen. It reads the Windows connection table every 2 seconds and is kept in memory only. Hide rows, clear the list, or turn it off in **Settings**. UDP and very short connections may not appear. The **Network tree** groups ranges and recently seen hosts under each VPN, with search.
 
-Search recent destinations by application, VPN, name or address. After inspecting a host, choose **Add bookmark** to save the query with an optional friendly name and tags. Bookmarks persist locally in the app's web storage even if you clear recent destinations. Use **Edit bookmark** → **Remove** to delete one.
+Search recent destinations by application, VPN, name or address. After inspecting a host, choose **Add bookmark** to save the query with an optional friendly name and tags. Bookmarks are saved with the app's settings and stay even if you clear recent destinations. Use **Edit bookmark** → **Remove** to delete one.
 
 Each bookmark shows the VPN carrying its traffic or **Direct** when no managed VPN handles it. While Destinations is open and a VPN is connected, VPNMosaic checks routes every five seconds and refreshes saved hostnames through Windows DNS once a minute. **Unknown** means the lookup failed.
 

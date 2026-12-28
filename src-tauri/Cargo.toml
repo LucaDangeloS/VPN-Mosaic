@@ -1,19 +1,25 @@
 [package]
 name = "vpnmosaic"
-version = "0.8.0"
+version = "0.9.0"
 license = "MIT"
 description = "Desktop controller for configurable SSL VPN relay profiles"
 edition = "2021"
 
 [build-dependencies]
-tauri-build = { version = "2", optional = true , features = [] }
+# Icon, version information and manifest of the Windows executable.
+winresource = { version = "0.1", optional = true }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", optional = true , features = ["tray-icon"] }
 tempfile = "3"
 sha2 = "0.10"
+regex = { version = "1", optional = true }
+# The UI framework. Pinned: it is experimental, and 0.1.0 on crates.io lacks what a tray app needs.
+zgui = { git = "https://github.com/zortax/zgui", rev = "6fabe3ba2758bb132260ca18dd43ec3aa05eaf9b", optional = true }
+zgui-ui = { git = "https://github.com/zortax/zgui", rev = "6fabe3ba2758bb132260ca18dd43ec3aa05eaf9b", optional = true }
+zgui-ui-tokens = { git = "https://github.com/zortax/zgui", rev = "6fabe3ba2758bb132260ca18dd43ec3aa05eaf9b", optional = true }
+tray-icon = { version = "0.29", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -35,15 +41,30 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_System_Time",
+    "Win32_Graphics_Gdi",
+    "Win32_Globalization",
 ] }
 # Native Windows backend: TLS to the gateway with the approved leaf pinned (no CA store).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build"]
+desktop = ["dep:regex", "dep:tray-icon", "dep:winresource", "dep:zgui", "dep:zgui-ui", "dep:zgui-ui-tokens"]
+# The installer build: the real app name and data folder. Without it the build is "VPNMosaic Dev".
+installed = []
 
 [[bin]]
 name = "vpnmosaic"
 path = "src/main.rs"
 required-features = ["desktop"]
+
+# Styling, layout and text shaping are too slow unoptimized; this crate still builds quickly.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+strip = "debuginfo"
