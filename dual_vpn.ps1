@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 # Read routing settings before launching WSL or requesting elevation.
 $configPath = Join-Path $PSScriptRoot 'vpnrelay.local.json'
 if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
-    throw 'Create vpnrelay.local.json with the VPN routes described in README.md.'
+    throw 'Create vpnrelay.local.json with the VPN routes described in docs/guide.md.'
 }
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 $networks = @($config.networks)

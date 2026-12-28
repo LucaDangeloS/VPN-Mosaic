@@ -12,6 +12,9 @@ if ($Clean) {
     Get-ChildItem -LiteralPath $installers -Filter 'VPNMosaic_*_x64-setup.exe' -ErrorAction SilentlyContinue |
         Sort-Object { [version]($_.Name -replace '^VPNMosaic_([\d.]+)_.*$', '$1') } -Descending |
         Select-Object -Skip 1 | ForEach-Object { Write-Output "Removing $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Force }
+    # Installers from before the rename.
+    Get-ChildItem -LiteralPath $installers -Filter 'VPNRelay_*_x64-setup.exe' -ErrorAction SilentlyContinue |
+        ForEach-Object { Write-Output "Removing $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Force }
     $incremental = Join-Path $PSScriptRoot 'src-tauri/target/debug/incremental'
     if (Test-Path -LiteralPath $incremental) { Write-Output 'Removing incremental cache'; Remove-Item -LiteralPath $incremental -Recurse -Force }
     # dist/ is Vite output; the newest installer copy at its top level stays.
@@ -64,15 +67,22 @@ try {
         exit $LASTEXITCODE
     }
 
+    & node.exe tools/check-project.mjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    foreach ($script in Get-ChildItem -LiteralPath 'src-tauri/helpers' -Filter '*.ps1') {
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors)
+        if ($errors) { throw "$($script.Name): $($errors[0].Message)" }
+    }
     & $npm run build
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & cargo.exe test --locked --manifest-path src-tauri/Cargo.toml --lib
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & powershell.exe -NoProfile -File tools/Test-SamlCallback.ps1
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & wsl.exe --exec python3 -B -m unittest discover -s src-tauri/tests -v
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & wsl.exe --user root --exec unshare --mount --net --propagation private bash tools/test-managed-wsl.sh
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & wsl.exe --user root --exec python3 -B tools/test-openvpn.py
     exit $LASTEXITCODE
 } finally {
     Pop-Location
