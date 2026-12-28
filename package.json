@@ -1,6 +1,7 @@
 {
   "name": "vpnmosaic-desktop",
   "version": "0.8.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {

@@ -57,3 +57,7 @@ The app is built with Tauri 2: a React interface, a Rust controller, and PowerSh
 ## Status
 
 VPNMosaic is in active development. The WSL backend is tested against simulated gateways and real OpenVPN servers. The native Windows backend and the helper service still need testing against real gateways.
+
+## License
+
+[MIT](LICENSE). You can use, change and redistribute VPNMosaic as long as you keep the copyright and license notice. The bundled Wintun driver has [its own license](src-tauri/vendor/wintun/LICENSE.txt).

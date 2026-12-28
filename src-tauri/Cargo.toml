@@ -1,6 +1,7 @@
 [package]
 name = "vpnmosaic"
 version = "0.8.0"
+license = "MIT"
 description = "Desktop controller for configurable SSL VPN relay profiles"
 edition = "2021"
 

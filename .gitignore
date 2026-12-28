@@ -1,6 +1,5 @@
 /node_modules/
 /dist/
-/old-installers/
 /.playwright-mcp/
 /src-tauri/target/
 /src-tauri/gen/
