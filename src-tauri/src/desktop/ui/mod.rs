@@ -147,14 +147,24 @@ impl Shell {
 
     /// The title bars; the pages follow the preference by themselves.
     pub fn apply_theme(self, theme: &str) {
-        let scheme = match theme {
-            "light" => Some(zgui::platform::ColorScheme::Light),
-            "dark" => Some(zgui::platform::ColorScheme::Dark),
-            _ => None,
-        };
+        let dark = theme == "dark" || (theme != "light" && self.store.system_dark.get_untracked());
+        let scheme = Some(if dark { zgui::platform::ColorScheme::Dark } else { zgui::platform::ColorScheme::Light });
         for window in [self.main, self.settings] {
             window.with_value(|window| if let Some(window) = window { window.set_theme(scheme) });
         }
+    }
+
+    /// Follows the light or dark mode of Windows. zgui creates its windows with the mode of that
+    /// moment as a fixed choice, so they never hear of a change (`prefers_dark` stays as it was).
+    fn follow_system(self) {
+        let ui = ui();
+        std::thread::spawn(move || native::watch_dark(|dark| {
+            post(&ui, move || {
+                self.store.system_dark.set(dark);
+                self.store.preferences.with_untracked(|preferences| self.apply_theme(&preferences.theme));
+            });
+            true
+        }));
     }
 
     /// Builds the windows again in the saved language.
@@ -243,7 +253,7 @@ fn start(controller: Arc<Controller>, hidden: bool) {
     provide_context(store);
     provide_context(shell);
     shell.open();
-    store.preferences.with_untracked(|preferences| shell.apply_theme(&preferences.theme));
+    shell.follow_system();
     shell.tray.set_value(tray::create(store, shell));
     shell.update_tray(&controller.tray_view());
 
@@ -278,11 +288,10 @@ enum Window {
 #[component]
 fn Root(page: Window) -> impl IntoView {
     let store = expect_context::<Store>();
-    let system_dark = use_window().prefers_dark();
     let dark = Memo::new(move |_| store.preferences.with(|preferences| match preferences.theme.as_str() {
         "dark" => true,
         "light" => false,
-        _ => system_dark.get(),
+        _ => store.system_dark.get(),
     }));
     effect(move |_: Option<()>| install_stylesheet("vpnmosaic-palette", if dark.get() { DARK } else { LIGHT }));
     view! {
@@ -607,6 +616,14 @@ mod native {
         }
     }
 
+    pub fn system_dark() -> bool {
+        crate::winnative::appearance::dark(crate::winnative::appearance::KEY)
+    }
+
+    pub fn watch_dark(changed: impl FnMut(bool) -> bool) {
+        crate::winnative::appearance::watch(crate::winnative::appearance::KEY, changed);
+    }
+
     /// "es-ES"
     pub fn system_language() -> String {
         let mut name = [0u16; 85];
@@ -630,6 +647,10 @@ mod native {
     pub fn wake() {}
     pub fn restore(_title: &str) {}
     pub fn place_popup(_title: &str, _x: i32, _y: i32) {}
+    pub fn system_dark() -> bool {
+        false
+    }
+    pub fn watch_dark(_changed: impl FnMut(bool) -> bool) {}
     pub fn system_language() -> String {
         std::env::var("LANG").unwrap_or_default()
     }

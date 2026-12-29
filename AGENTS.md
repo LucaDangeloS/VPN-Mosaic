@@ -28,7 +28,7 @@ Interface (src-tauri/src/desktop/ui/: mod.rs opens the windows, state.rs holds w
      (main.rs and lib.rs only start it; build.rs embeds the icon, version and manifest)
        ├─ planner.rs        CIDR collision planning + stable alias leases (pure logic, unit-tested)
        ├─ winroutes.rs      Windows route table + registry reads (IP Helper, no PowerShell)
-       ├─ winnative.rs      Credential Manager, HKCU Run key, TCP connection table, single-instance mutex
+       ├─ winnative.rs      Credential Manager, HKCU Run key, Windows light/dark mode, TCP connection table, single-instance mutex
        ├─ openvpn.rs        .ovpn allowlist parser, sign-in helpers shared by both backends
        ├─ native/           Native Windows backend and helper service (see "Native backend and helper service")
        ├─ helpers/inventory.ps1   reads the Windows IPv4 route table (JSON)
@@ -134,7 +134,7 @@ Before you report work as done, run `.\dev.ps1 -Test`. It also parse-checks the 
 
 ## Versioning
 
-When you ship a new installer, bump the version in **all** of these: `package.json`, `package-lock.json` (top two entries), `src-tauri/Cargo.toml`, the `vpnmosaic` entry in `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. The last one sets the installer file name. Current version: **0.9.0**.
+When you ship a new installer, bump the version in **all** of these: `package.json`, `package-lock.json` (top two entries), `src-tauri/Cargo.toml`, the `vpnmosaic` entry in `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. The last one sets the installer file name. Current version: **0.9.1**.
 
 **After every successful installer build, copy the newly built installer to the top level of `dist/` and overwrite the existing installer for that version.** Verify that the copy in `dist/` matches the new build.
 
@@ -180,6 +180,7 @@ Drawn by [zgui](https://github.com/zortax/zgui): components and signals like Lep
   - In `view!`, a component or element without children that is followed by `{…}` takes it as its children: give it an empty `{}`.
   - Nothing posted with `Ui::post` runs while every window is hidden or minimized (it waits for a repaint Windows never sends), so the tray would stop answering. `post` also wakes the window (`native::wake`), and `Store::poll` does it while `Store::run` waits for an answer.
   - An endless CSS animation keeps most of a core busy: use none.
+  - Windows are created with the light or dark mode of that moment as a fixed choice, so `prefers_dark` never changes afterwards. `Store.system_dark` follows the registry instead (`winnative::appearance::watch`, `Shell::follow_system`).
   - Sizes in `rem` change after a window is minimized and restored: use `px`.
   - A canvas inside a closure that runs again panics: wrap it in `Kept` (`traffic.rs`).
   - No `:has()`, SVG paint properties or `prefers-reduced-motion`.

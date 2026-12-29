@@ -1,5 +1,5 @@
 //! Small Windows APIs the desktop app calls directly: Credential Manager (saved VPN passwords),
-//! the per-user Run key (start with Windows), the TCP connection table (recent destinations) and
+//! the per-user Run key (start with Windows), the light or dark mode of Windows, the TCP connection table (recent destinations) and
 //! a per-installation mutex (one running app). No PowerShell, no elevation.
 
 use std::net::Ipv4Addr;
@@ -121,6 +121,62 @@ pub mod startup {
     }
 }
 
+/// The light or dark mode chosen in Windows Settings for apps.
+pub mod appearance {
+    use super::wide;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_SUCCESS, WAIT_OBJECT_0},
+        System::{
+            Registry::{
+                RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_DWORD,
+            },
+            Threading::{CreateEventW, WaitForSingleObject, INFINITE},
+        },
+    };
+
+    pub const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+    /// Windows without the value is light.
+    pub fn dark(key: &str) -> bool {
+        let (key, value) = (wide(key), wide("AppsUseLightTheme"));
+        let (mut light, mut size) = (1u32, size_of::<u32>() as u32);
+        // SAFETY: NUL-terminated names; the buffer and its size match.
+        let status = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&raw mut light).cast(), &mut size)
+        };
+        status == ERROR_SUCCESS && light == 0
+    }
+
+    /// Reports the mode now and at every change, sleeping in between, until `changed` returns false.
+    pub fn watch(key: &str, mut changed: impl FnMut(bool) -> bool) {
+        let name = wide(key);
+        let mut handle: HKEY = std::ptr::null_mut();
+        // SAFETY: the key and the event are used by this thread only and closed at the end; the
+        // notification is asked for before each read, so no change falls in between.
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, KEY_NOTIFY, &mut handle) != ERROR_SUCCESS {
+                changed(dark(key));
+                return;
+            }
+            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let mut last = None;
+            while !event.is_null() && RegNotifyChangeKeyValue(handle, 0, REG_NOTIFY_CHANGE_LAST_SET, event, 1) == ERROR_SUCCESS {
+                let now = dark(key);
+                if last.replace(now) != Some(now) && !changed(now) {
+                    break;
+                }
+                if WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 {
+                    break;
+                }
+            }
+            if !event.is_null() {
+                CloseHandle(event);
+            }
+            RegCloseKey(handle);
+        }
+    }
+}
+
 /// An established IPv4 TCP connection of any local process.
 pub struct Flow {
     pub remote: Ipv4Addr,
@@ -209,6 +265,34 @@ mod tests {
         super::credentials::delete(&target).unwrap();
         assert_eq!(super::credentials::read(&target).unwrap(), None);
         super::credentials::delete(&target).unwrap();
+    }
+
+    #[test]
+    fn follows_the_windows_light_or_dark_mode() {
+        use windows_sys::Win32::System::Registry::{RegDeleteKeyW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
+        // A key of its own: the real one would change the user's desktop.
+        let key = format!(r"Software\VPNMosaicTest{}", std::process::id());
+        let set = |light: u32| unsafe {
+            let (key, value) = (super::wide(&key), super::wide("AppsUseLightTheme"));
+            assert_eq!(RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_DWORD, (&raw const light).cast(), 4), 0);
+        };
+        assert!(!super::appearance::dark(&key));
+        set(1);
+        let (sender, seen) = std::sync::mpsc::channel();
+        let watched = key.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut left = 3;
+            super::appearance::watch(&watched, |dark| { sender.send(dark).unwrap(); left -= 1; left > 0 });
+        });
+        let next = || seen.recv_timeout(std::time::Duration::from_secs(10));
+        let mut modes = vec![next()];
+        for light in [0, 1] {
+            set(light);
+            modes.push(next());
+        }
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, super::wide(&key).as_ptr()) };
+        assert_eq!(modes, [Ok(false), Ok(true), Ok(false)]);
+        watcher.join().unwrap();
     }
 
     #[test]

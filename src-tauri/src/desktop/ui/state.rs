@@ -120,6 +120,8 @@ pub struct Store {
     pub about: RwSignal<bool>,
     pub confirm: RwSignal<Option<Confirm>>,
     pub preferences: RwSignal<Preferences>,
+    /// Windows is in dark mode; `Shell::follow_system` keeps it current.
+    pub system_dark: RwSignal<bool>,
     pub backends: RwSignal<Backends>,
     pub bookmarks: RwSignal<Vec<Bookmark>>,
     pub events: RwSignal<Vec<Entry>>,
@@ -138,6 +140,7 @@ impl Store {
         Self {
             controller: StoredValue::new(controller),
             epoch: RwSignal::new(0),
+            system_dark: RwSignal::new(super::native::system_dark()),
             snapshot,
             sessions,
             profiles: Memo::new(move |_| {

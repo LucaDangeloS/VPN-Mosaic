@@ -1,6 +1,6 @@
 {
   "name": "vpnmosaic-desktop",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "license": "MIT",
   "private": true,
   "description": "Only the installer needs Node: the Tauri command-line tool packages the Rust build with NSIS.",
