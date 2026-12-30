@@ -391,7 +391,7 @@ fn Bookmarks(pick: UnsyncCallback<String>) -> impl IntoView {
                     box(class = "h2") {{t("Bookmarks")}}
                     TextBox(value = filter, label = t("Search bookmarks"), placeholder = t("Search bookmarks"), class = "search")
                 }
-                column(class = "list") {{rows.clone()}}
+                column(class = "list") {{rows}}
             }
         }
     }

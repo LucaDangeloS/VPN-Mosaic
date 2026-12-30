@@ -3,7 +3,7 @@
   "version": "0.9.1",
   "license": "MIT",
   "private": true,
-  "description": "Only the installer needs Node: the Tauri command-line tool packages the Rust build with NSIS.",
+  "description": "Packages the installer: the Tauri command-line tool is used only to wrap the finished program with NSIS.",
   "scripts": {
     "bundle": "tauri bundle --debug --bundles nsis"
   },

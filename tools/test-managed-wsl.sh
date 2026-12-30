@@ -109,7 +109,7 @@ for name in primary secondary; do
     servers+=("$!")
     ip netns exec "remote-$name" python3 "$work/upstream.py" > "$work/$name/dns.log" 2>&1 &
     servers+=("$!")
-    cp "$project/src-tauri/helpers/dns.py" "$project/src-tauri/helpers/chain.py" "$work/$name/"
+    cp "$project/app/helpers/dns.py" "$project/app/helpers/chain.py" "$work/$name/"
     printf 'test-user\n' > "$work/$name/input"
 done
 # The "system DNS" (the Wi-Fi's, on Windows): knows public.test, nothing internal.
@@ -140,12 +140,12 @@ printf '192.168.56.0/24\t192.168.56.0/24\n' > "$work/primary/routes.tsv"
 printf '192.168.56.0/24\t10.250.0.0/24\n192.168.110.2/32\t192.168.110.2/32\n' > "$work/secondary/routes.tsv"
 (
     cd "$work/primary"
-    VPNRELAY_KEEPALIVE_SECONDS=1 MOCK_REMOTE=remote-primary MOCK_TRANSIT=198.18.11 bash "$project/src-tauri/helpers/session.sh" vpn1 < input
+    VPNRELAY_KEEPALIVE_SECONDS=1 MOCK_REMOTE=remote-primary MOCK_TRANSIT=198.18.11 bash "$project/app/helpers/session.sh" vpn1 < input
 ) > "$work/primary/session.log" 2>&1 &
 sessions+=("$!")
 (
     cd "$work/secondary"
-    MOCK_REMOTE=remote-secondary MOCK_TRANSIT=198.18.12 bash "$project/src-tauri/helpers/session.sh" vpn2 < input
+    MOCK_REMOTE=remote-secondary MOCK_TRANSIT=198.18.12 bash "$project/app/helpers/session.sh" vpn2 < input
 ) > "$work/secondary/session.log" 2>&1 &
 sessions+=("$!")
 
@@ -262,7 +262,7 @@ echo 'PASS: both profiles clean up their own routes and restore forwarding after
 
 # Browser SSO: session.ps1 receives the IdP redirect on Windows and forwards the ID.
 mkdir "$work/saml"
-cp "$project/src-tauri/helpers/saml-callback.py" "$work/saml/"
+cp "$project/app/helpers/saml-callback.py" "$work/saml/"
 cat > "$work/saml/request.json" <<'PLAN'
 {"connection":{"host":"two.example","port":8443,"username":"","authentication":"saml","samlPort":8020},"pin":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","dns":null,"mappings":[{"original":"192.168.110.2/32","alias":null}]}
 PLAN
@@ -270,7 +270,7 @@ printf '192.168.110.2/32\t192.168.110.2/32\n' > "$work/saml/routes.tsv"
 (
     cd "$work/saml"
     MOCK_REMOTE=remote-secondary MOCK_TRANSIT=198.18.13 MOCK_SAML_ID="$work/saml/received-id" \
-        bash "$project/src-tauri/helpers/session.sh" vpn2 < /dev/null
+        bash "$project/app/helpers/session.sh" vpn2 < /dev/null
 ) > "$work/saml/session.log" 2>&1 &
 sessions+=("$!")
 for tries in {1..100}; do [[ ! -e $work/saml/saml-ready ]] || break; sleep .1; done
@@ -294,7 +294,7 @@ echo 'PASS: browser SSO waits for the callback, delivers the session ID inside t
 
 # Auto-detection: the tunnel reports pushed routes and DNS; the test plays the desktop app's planner.
 mkdir "$work/auto"
-cp "$project/src-tauri/helpers/dns.py" "$project/src-tauri/helpers/learn.py" "$work/auto/"
+cp "$project/app/helpers/dns.py" "$project/app/helpers/learn.py" "$work/auto/"
 resolver_before=$(cat /etc/resolv.conf 2>/dev/null || true)
 cat > "$work/auto/request.json" <<'PLAN'
 {"connection":{"host":"one.example","port":443,"username":"test-user","autoDetect":true},"pin":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","dns":null,"mappings":[]}
@@ -302,7 +302,7 @@ PLAN
 : > "$work/auto/routes.tsv"
 (
     cd "$work/auto"
-    MOCK_REMOTE=remote-primary MOCK_TRANSIT=198.18.14 bash "$project/src-tauri/helpers/session.sh" vpn1 < "$work/primary/input"
+    MOCK_REMOTE=remote-primary MOCK_TRANSIT=198.18.14 bash "$project/app/helpers/session.sh" vpn1 < "$work/primary/input"
 ) > "$work/auto/session.log" 2>&1 &
 sessions+=("$!")
 for tries in {1..150}; do [[ ! -e $work/auto/detected.json ]] || break; sleep .1; done
@@ -484,7 +484,7 @@ cp "$work/auto/request.json" "$work/noplan/request.json"
 : > "$work/noplan/routes.tsv"
 (
     cd "$work/noplan"
-    MOCK_REMOTE=remote-primary MOCK_TRANSIT=198.18.15 bash "$project/src-tauri/helpers/session.sh" vpn1 < "$work/primary/input"
+    MOCK_REMOTE=remote-primary MOCK_TRANSIT=198.18.15 bash "$project/app/helpers/session.sh" vpn1 < "$work/primary/input"
 ) > "$work/noplan/session.log" 2>&1 &
 noplan=$!
 for tries in {1..150}; do [[ ! -e $work/noplan/detected.json ]] || break; sleep .1; done
@@ -497,11 +497,11 @@ echo 'PASS: auto-detected sessions publish routes only after the app plans them,
 # cleanup.sh must remove them and leave the other, live session alone.
 start_session() {  # folder fixture profile transit
     mkdir -p "$work/$1"
-    cp "$project/src-tauri/helpers/dns.py" "$project/src-tauri/helpers/learn.py" "$work/$1/"
+    cp "$project/app/helpers/dns.py" "$project/app/helpers/learn.py" "$work/$1/"
     cp "$work/$2/request.json" "$work/$2/routes.tsv" "$work/$1/"
     (
         cd "$work/$1"
-        MOCK_REMOTE="remote-$2" MOCK_TRANSIT="$4" exec bash "$project/src-tauri/helpers/session.sh" "$3" < "$work/primary/input"
+        MOCK_REMOTE="remote-$2" MOCK_TRANSIT="$4" exec bash "$project/app/helpers/session.sh" "$3" < "$work/primary/input"
     ) > "$work/$1/session.log" 2>&1 &
     sessions+=("$!")
     for tries in {1..150}; do [[ ! -e $work/$1/linux-ready.txt ]] || return 0; sleep .1; done
@@ -525,7 +525,7 @@ done
 sleep .3
 [[ -n $(ip rule show priority 21371) && -n $(ip route show 10.250.0.0/24) ]] && ip netns list | grep -q '^vpnrelay-vpn37' ||
     { echo 'FAIL: the simulated crash left nothing to clean' >&2; exit 1; }
-report=$(bash "$project/src-tauri/helpers/cleanup.sh")
+report=$(bash "$project/app/helpers/cleanup.sh")
 echo "$report"
 [[ $report == vpn37:* && $report != *vpn1:* ]] || { echo 'FAIL: unexpected cleanup report' >&2; exit 1; }
 if ip netns list | grep -q '^vpnrelay-vpn37' || ip link show vr37-host >/dev/null 2>&1 ||
@@ -534,7 +534,7 @@ if ip netns list | grep -q '^vpnrelay-vpn37' || ip link show vr37-host >/dev/nul
     echo 'FAIL: cleanup left crashed-session objects behind' >&2; exit 1
 fi
 check_http primary 192.168.56.2
-[[ -z $(bash "$project/src-tauri/helpers/cleanup.sh") ]] || { echo 'FAIL: cleanup touched a live session' >&2; exit 1; }
+[[ -z $(bash "$project/app/helpers/cleanup.sh") ]] || { echo 'FAIL: cleanup touched a live session' >&2; exit 1; }
 echo 'PASS: cleanup removes a crashed session (namespace, link, routes, policy, NAT) and spares the live one'
 touch "$work/survivor/linux-stop"
 wait "${sessions[-1]}" || true
@@ -546,7 +546,7 @@ ip rule add iif eth-proof lookup main suppress_prefixlength 0 priority 21020
 ip rule add iif eth-proof lookup 21020 priority 21021
 # Another program's rule in VPNRelay's priority range stays.
 ip rule add iif eth-proof lookup 777 priority 21031
-report=$(bash "$project/src-tauri/helpers/cleanup.sh")
+report=$(bash "$project/app/helpers/cleanup.sh")
 echo "$report"
 if [[ $report == vpn2:* ]] || ! ip link show vrp-host >/dev/null 2>&1 ||
     [[ -z $(ip rule show priority 21020) || -z $(ip rule show priority 21021) || -z $(ip rule show priority 21031) ]]; then

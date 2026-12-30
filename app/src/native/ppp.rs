@@ -27,9 +27,6 @@ const IPCP_ADDRESS: u8 = 3;
 const IPCP_PRIMARY_DNS: u8 = 129;
 const IPCP_SECONDARY_DNS: u8 = 131;
 
-/// Largest PPP payload accepted from the gateway.
-pub const MAX_PACKET: usize = 0xFFFF - 8;
-
 pub fn frame(protocol: u16, payload: &[u8]) -> Vec<u8> {
     let ppp = payload.len() + 2;
     let mut out = Vec::with_capacity(ppp + 6);

@@ -60,4 +60,4 @@ VPNMosaic is in active development. The WSL backend is tested against simulated 
 
 ## License
 
-[MIT](LICENSE). You can use, change and redistribute VPNMosaic as long as you keep the copyright and license notice. The bundled Wintun driver has [its own license](src-tauri/vendor/wintun/LICENSE.txt), and zgui is under [Apache 2.0](src-tauri/vendor/zgui/LICENSE.txt).
+[MIT](LICENSE). You can use, change and redistribute VPNMosaic as long as you keep the copyright and license notice. The bundled Wintun driver has [its own license](app/vendor/wintun/LICENSE.txt), and zgui is under [Apache 2.0](app/vendor/zgui/LICENSE.txt).

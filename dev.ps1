@@ -8,14 +8,14 @@ $ErrorActionPreference = 'Stop'
 if ($Clean) {
     $before = (Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
         Measure-Object Length -Sum).Sum
-    $installers = Join-Path $PSScriptRoot 'src-tauri/target/debug/bundle/nsis'
+    $installers = Join-Path $PSScriptRoot 'app/target/debug/bundle/nsis'
     Get-ChildItem -LiteralPath $installers -Filter 'VPNMosaic_*_x64-setup.exe' -ErrorAction SilentlyContinue |
         Sort-Object { [version]($_.Name -replace '^VPNMosaic_([\d.]+)_.*$', '$1') } -Descending |
         Select-Object -Skip 1 | ForEach-Object { Write-Output "Removing $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Force }
     # Installers from before the rename.
     Get-ChildItem -LiteralPath $installers -Filter 'VPNRelay_*_x64-setup.exe' -ErrorAction SilentlyContinue |
         ForEach-Object { Write-Output "Removing $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Force }
-    $incremental = Join-Path $PSScriptRoot 'src-tauri/target/debug/incremental'
+    $incremental = Join-Path $PSScriptRoot 'app/target/debug/incremental'
     if (Test-Path -LiteralPath $incremental) { Write-Output 'Removing incremental cache'; Remove-Item -LiteralPath $incremental -Recurse -Force }
     # dist/ keeps its newest installer.
     Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'dist') -Filter 'VPNMosaic_*_x64-setup.exe' -ErrorAction SilentlyContinue |
@@ -26,7 +26,7 @@ if ($Clean) {
     if ($Deep) {
         $bin = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cargo\bin'
         $env:Path = "$bin;$env:Path"
-        & cargo.exe clean --manifest-path (Join-Path $PSScriptRoot 'src-tauri/Cargo.toml')
+        & cargo.exe clean --manifest-path (Join-Path $PSScriptRoot 'app/Cargo.toml')
     }
     $after = (Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
         Measure-Object Length -Sum).Sum
@@ -52,32 +52,32 @@ try {
             & $npm ci
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
-        & cargo.exe build --locked --features installed --manifest-path src-tauri/Cargo.toml
+        & cargo.exe build --locked --features installed --manifest-path app/Cargo.toml
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & $npm run bundle
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
-        $setup = "src-tauri/target/debug/bundle/nsis/VPNMosaic_${version}_x64-setup.exe"
+        $setup = "app/target/debug/bundle/nsis/VPNMosaic_${version}_x64-setup.exe"
         $null = New-Item -ItemType Directory -Path 'dist' -Force
         Copy-Item -LiteralPath $setup -Destination 'dist' -Force
         Write-Output "Installer: $(Resolve-Path -LiteralPath (Join-Path 'dist' (Split-Path -Leaf $setup)))"
         exit 0
     }
     if (-not $Test) {
-        & cargo.exe run --manifest-path src-tauri/Cargo.toml
+        & cargo.exe run --manifest-path app/Cargo.toml
         exit $LASTEXITCODE
     }
 
     & node.exe tools/check-project.mjs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    foreach ($script in Get-ChildItem -LiteralPath 'src-tauri/helpers' -Filter '*.ps1') {
+    foreach ($script in Get-ChildItem -LiteralPath 'app/helpers' -Filter '*.ps1') {
         $errors = $null
         $null = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors)
         if ($errors) { throw "$($script.Name): $($errors[0].Message)" }
     }
-    & cargo.exe test --locked --manifest-path src-tauri/Cargo.toml --lib
+    & cargo.exe test --locked --manifest-path app/Cargo.toml --lib
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & wsl.exe --exec python3 -B -m unittest discover -s src-tauri/tests -v
+    & wsl.exe --exec python3 -B -m unittest discover -s app/tests -v
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & wsl.exe --user root --exec unshare --mount --net --propagation private bash tools/test-managed-wsl.sh
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

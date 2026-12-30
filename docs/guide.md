@@ -10,7 +10,7 @@ Run `.\dev.ps1` from this folder to open **VPNMosaic Dev**. The first build take
 
 The dev window uses separate settings, alias reservations, and session files. It can preview the live routing table while the installed app is connected. Disconnect installed sessions first if you want the dev app to open a live tunnel. WSL namespaces and the Windows routing and DNS policy tables are shared by both apps.
 
-Run `.\dev.ps1 -Test` to test the interface's logic, CIDR planning, DNS, and both managed tunnels without logging into either real VPN. It also runs a simulated browser SSO login, route and DNS auto-detection, and checks the browser callback. `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored` additionally plans a detection report against the live (read-only) route tables. It also runs real OpenVPN clients and servers, which need `openvpn` and `python3-cryptography` in WSL. The managed-tunnel tests run in disposable WSL namespaces and exercise traffic from a simulated Windows host, including replies after each tunnel takes over its default route.
+Run `.\dev.ps1 -Test` to test the interface's logic, CIDR planning, DNS, and both managed tunnels without logging into either real VPN. It also runs a simulated browser SSO login, route and DNS auto-detection, and checks the browser callback. `cargo test --manifest-path app/Cargo.toml --lib -- --ignored` additionally plans a detection report against the live (read-only) route tables. It also runs real OpenVPN clients and servers, which need `openvpn` and `python3-cryptography` in WSL. The managed-tunnel tests run in disposable WSL namespaces and exercise traffic from a simulated Windows host, including replies after each tunnel takes over its default route.
 
 To diagnose a name on the first saved connection, run `.\tools\Test-VpnRelayDns.ps1 -Name host.example` with the actual hostname. Add `-Dev` for dev-managed sessions or `-Profile vpn2` for the second connection slot (slots are numbered in the order connections were added; a removed connection frees its number). The check compares Windows DNS, the relay, and the configured VPN nameservers. The last check uses `dig` from the default WSL distro's `dnsutils` package.
 
@@ -95,9 +95,9 @@ The **Groups** page connects several VPNs one after another, in the order you ti
 
 With saved connections, VPNMosaic opens on **Overview**. Select **Combined traffic** or one online VPN, choose one or five minutes, then hover over the graph to read both rates. With the graph focused, use the arrow keys to step through samples or Home and End to jump to the oldest and newest samples. A gap means a measurement is missing.
 
-In **Network topology**, native VPNs connect directly to Windows. VPNs using WSL share a **WSL 2** node. Click a VPN name for its session or its range count for **Routes**, including address translations and conflicts. With more than four VPNs, filter by name or gateway. The moving lines indicate traffic and respect reduced motion.
+In **Network topology**, native VPNs connect directly to Windows. VPNs using WSL share a **WSL 2** node. Click a VPN name for its session or its range count for **Routes**, including address translations and conflicts. With more than four VPNs, filter by name or gateway. Highlighted lines indicate traffic.
 
-**Events** shows up to 300 recent changes observed by the main window. Filter by connection or event type. **Pause** freezes the view while new entries arrive. **Resume** displays the latest entries. This in-memory list resets on window reload and excludes prompt answers.
+**Events** shows up to 300 recent changes observed by the main window. Filter by connection or event type. **Pause** freezes the view while new entries arrive. **Resume** displays the latest entries. This in-memory list is cleared when you quit VPNMosaic and excludes prompt answers.
 
 ## Notification area, startup and traffic
 
@@ -189,7 +189,7 @@ Only one VPN can be in Full or Learn mode at a time. Each session keeps a `/32` 
 Use this for gateways that open a browser to sign in, such as FortiClient profiles with "external browser" SAML login.
 
 1. Under **Add connection**, set **Authentication** to **Browser SSO (SAML)**. Set **Browser callback port** to the port configured on the FortiGate. FortiGate defaults to `8020`, the same port FortiClient uses. You don't need a username.
-2. Click **Connect** and review the gateway certificate as usual. Approve Windows elevation and any `sudo` prompt in the WSL window.
+2. Click **Connect** and review the gateway certificate as usual. Approve Windows elevation.
 3. VPNMosaic opens `https://<gateway>:<port>/remote/saml/start?redirect=1` in your default Windows browser. Sign in with the identity provider. The IdP redirects the browser to `http://127.0.0.1:<callback port>/?id=…`, and VPNMosaic receives the redirect on Windows loopback, without administrator rights.
 4. OpenFortiVPN waits with `--saml-login=<callback port>` inside the profile's namespace, and VPNMosaic delivers the session ID to it there. The tunnel comes up and routes are installed as for password logins.
 
@@ -218,11 +218,11 @@ Names outside every configured domain go through a chain while no VPN is in Full
 2. Only when it has no answer (non-existent, refused, failed or silent) are the enabled VPNs asked, all at once. The first one in your order that answers wins, with its addresses translated as usual.
 3. A name the internet says doesn't exist but a VPN answers, such as an internal Active Directory domain, is then sent straight to that VPN until you disconnect. This stops a slow first answer from leaving the name broken in other programs (Burp, Java, CLI tools). To keep the domain permanently, add it from **Seen on this VPN** on the connection's DNS tab.
 
-Set the order and toggles in **Settings → DNS for other names**. Windows lists the system DNS after the chain too, so names still resolve if VPNMosaic or WSL stops. The chain is off while a VPN carries all traffic, and that VPN's DNS answers everything. `nslookup` ignores these rules; test with `Resolve-DnsName` or a browser.
+Set the order and toggles on the **DNS** page. Windows lists the system DNS after the chain too, so names still resolve if VPNMosaic or WSL stops. The chain is off while a VPN carries all traffic, and that VPN's DNS answers everything. `nslookup` ignores these rules; test with `Resolve-DnsName` or a browser.
 
 ## Language and settings
 
-The installer asks for a language (English or Español). Change it later, together with the theme, the tunnel mode used on connect, automatic learning, recent destinations and the startup and notification area options, under **Settings** in the menu bar.
+The installer asks for a language (English or Español). Change it later, together with the theme, the tunnel mode used on connect, automatic learning, recent destinations and the startup and notification area options, under **Settings** in the side menu.
 
 ## Standalone scripts
 

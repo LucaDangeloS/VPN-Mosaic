@@ -438,7 +438,7 @@ mod tests {
         let first = plan(&[collision.clone(), route("10.250.0.0/16", None)], &mut leases);
         let preferred = first.iter().find(|row| row.original == "192.168.56.0/24").unwrap();
         assert_eq!(preferred.alias.as_deref(), Some("172.30.0.0/24"));
-        let second = plan(&[collision.clone()], &mut leases);
+        let second = plan(std::slice::from_ref(&collision), &mut leases);
         assert!(second.contains(preferred));
         let clash = plan(&[collision, route("172.30.0.0/24", None)], &mut leases);
         let blocked = clash.iter().find(|row| row.original == preferred.original).unwrap();

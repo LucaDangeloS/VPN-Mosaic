@@ -16,9 +16,9 @@ const lock = JSON.parse(read("package-lock.json"));
 const found = {
   "package-lock.json": lock.version,
   "package-lock.json (packages)": lock.packages[""].version,
-  "src-tauri/tauri.conf.json": JSON.parse(read("src-tauri/tauri.conf.json")).version,
-  "src-tauri/Cargo.toml": /^version = "(.+)"/m.exec(read("src-tauri/Cargo.toml"))?.[1],
-  "src-tauri/Cargo.lock": /name = "vpnmosaic"\r?\nversion = "(.+)"/.exec(read("src-tauri/Cargo.lock"))?.[1],
+  "app/tauri.conf.json": JSON.parse(read("app/tauri.conf.json")).version,
+  "app/Cargo.toml": /^version = "(.+)"/m.exec(read("app/Cargo.toml"))?.[1],
+  "app/Cargo.lock": /name = "vpnmosaic"\r?\nversion = "(.+)"/.exec(read("app/Cargo.lock"))?.[1],
   "AGENTS.md": /Current version: \*\*(.+?)\*\*/.exec(agents)?.[1],
 };
 for (const [path, value] of Object.entries(found)) {
@@ -26,7 +26,7 @@ for (const [path, value] of Object.entries(found)) {
 }
 
 // AGENTS.md names every source file, and no file that is gone.
-for (const path of files.filter((path) => /^(src-tauri\/(src|helpers|tests)|tools)\/.*\.(rs|css|mjs|ps1|sh|py)$/.test(path))) {
+for (const path of files.filter((path) => /^(app\/(src|helpers|tests)|tools)\/.*\.(rs|css|mjs|ps1|sh|py)$/.test(path))) {
   if (!agents.includes(basename(path))) problems.push(`AGENTS.md does not mention ${path}.`);
 }
 for (const [, name] of agents.matchAll(/`([\w./-]+\.(?:rs|css|tsx?|mjs|ps1|sh|py))`/g)) {
@@ -39,8 +39,8 @@ for (const path of files.filter((path) => path.endsWith(".md"))) {
   }
 }
 
-const spanish = read("src-tauri/src/desktop/ui/spanish.rs");
-for (const path of files.filter((path) => /^src-tauri\/src\/desktop\/ui\/.*\.rs$/.test(path))) {
+const spanish = read("app/src/desktop/ui/spanish.rs");
+for (const path of files.filter((path) => /^app\/src\/desktop\/ui\/.*\.rs$/.test(path))) {
   const text = read(path).split("#[cfg(test)]\nmod tests")[0];
   const strings = [...text.matchAll(/\btf?\(\s*"((?:[^"\\]|\\.)*)"/g), ...text.matchAll(/\bcount\([^"()]*(?:\([^()]*\))?[^"()]*"([^"]+)",\s*"([^"]+)"/g)];
   for (const string of strings.flatMap((match) => match.slice(1))) {

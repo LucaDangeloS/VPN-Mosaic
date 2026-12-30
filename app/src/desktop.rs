@@ -1657,7 +1657,7 @@ impl Controller {
         let mut networks: Vec<LearnedNetwork> = settings.learned_for(profile, &routes).into_iter().map(|cidr| {
             let inside: Vec<_> = observed.iter().filter(|(ip, _)| cidr.overlaps(Cidr::host(*ip))).collect();
             let mut hosts: Vec<_> = inside.clone();
-            hosts.sort_by(|a, b| b.1.cmp(&a.1));
+            hosts.sort_by_key(|host| std::cmp::Reverse(host.1));
             LearnedNetwork {
                 cidr: cidr.to_string(),
                 hits: inside.iter().map(|(_, hits)| hits).sum(),
@@ -2518,7 +2518,7 @@ impl Controller {
                 }
             }
             recent.retain(|entry| now.saturating_sub(entry.last_seen) <= 5 * 60 * 1000);
-            recent.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+            recent.sort_by_key(|entry| std::cmp::Reverse(entry.last_seen));
             recent.truncate(300);
         }
         #[cfg(not(windows))]
@@ -2952,7 +2952,7 @@ impl Controller {
                 }
             }
         };
-        let Ok(lock) = fs::OpenOptions::new().create(true).write(true).share_mode(0).open(folder.join("session.lock")) else {
+        let Ok(lock) = fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(folder.join("session.lock")) else {
             return status("failed", "Another helper still holds this session.");
         };
         let Some(request) = read_json::<Request>(&folder.join("request.json")).ok().flatten() else {

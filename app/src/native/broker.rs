@@ -5,6 +5,7 @@
 //!   - wsl: `helpers\session.ps1 -Session <folder>` with the caller's own administrator token
 //!     (the session talks to the caller's WSL, which LocalSystem cannot reach);
 //!   - cleanup: `helpers\cleanup.ps1 -Run` with that same token.
+//!
 //! Callers must be the VPNMosaic executable of this installation, and session folders must be the
 //! caller's own, without junctions or links on the way.
 //!
@@ -116,7 +117,7 @@ fn own_exe() -> Result<PathBuf> {
 }
 
 fn program_files() -> Vec<PathBuf> {
-    ["ProgramW6432", "ProgramFiles"].iter().filter_map(|name| std::env::var_os(name)).map(PathBuf::from).collect()
+    ["ProgramW6432", "ProgramFiles"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect()
 }
 
 /// The helper only runs from an administrator-only folder.

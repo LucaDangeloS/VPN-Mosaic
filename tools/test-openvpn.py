@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPERS = ROOT / "src-tauri" / "helpers"
+HELPERS = ROOT / "app" / "helpers"
 
 
 def identity(name, issuer=None, purpose=None):

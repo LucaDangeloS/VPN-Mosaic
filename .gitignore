@@ -1,8 +1,7 @@
 /node_modules/
 /dist/
 /.playwright-mcp/
-/src-tauri/target/
-/src-tauri/gen/
+/app/target/
 __pycache__/
 *.log
 /vpnrelay.local.json
